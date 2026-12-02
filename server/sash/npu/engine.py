@@ -1,0 +1,1656 @@
+"""Native Huawei Ascend 910 (d801 / dav-c100) Inference Engine for Lumine 2 / Qwen3.5-9B.
+
+Implements the complete SASH GraphExecutor contract on Ascend 910 using pure
+PyTorch + torch_npu with FRACTAL_NZ FP16 weights, npu_rms_norm, npu_rotary_mul,
+chunked WY Gated DeltaNet prefill, BNSD FP16 GQA KV cache, MTP T=4 speculative
+decoding with exact rejection sampling and rollback, and ~475-row sparse action
+grammar projection.
+
+Architecture preserves tp_rank / tp_size weight-sharding hooks so multi-card TP
+can be layered on cleanly when additional NPUs are mounted later.
+"""
+from __future__ import annotations
+
+import gc
+import json
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+from safetensors import safe_open
+import torch
+import torch.nn.functional as F
+import torch_npu
+
+from sash import config
+from sash import special_tokens as st
+from sash.protocol.action_only import FORBIDDEN_IDS
+from sash.npu import ops
+from sash.npu.grammar import (
+    NpuActionGrammar,
+    apply_top_p_probs,
+    make_npu_grammar,
+    sample_from_probs,
+)
+
+
+# ── Configuration & Model Geometry ───────────────────────────────────────────
+
+MODEL_PATH: str = config.get_str("MODEL_PATH") or ""
+DEVICE: str = os.environ.get("ASCEND_DEVICE", "npu:0")
+DTYPE: torch.dtype = torch.float16
+
+ATTENTION_BACKEND: str = "ascend_bnsd_fp16"
+FUSED_DECODE_NSPLIT: int = 1
+MTP_ROLLBACK: bool = config.get_bool("MTP_ROLLBACK")
+MTP_LOCAL_PREFILL: bool = config.get_bool("MTP_LOCAL_PREFILL")
+MTP_LOCAL_MAX_CHUNK: int = config.get_int("MTP_LOCAL_MAX_CHUNK")
+MTP_KV_LEN: int = config.get_int("MTP_KV_LEN")
+MTP_REASONING_TEMPERATURE: float = config.get_float("MTP_REASONING_TEMPERATURE")
+MTP_ACTION_TEMPERATURE: float = config.get_float("MTP_ACTION_TEMPERATURE")
+PHASE_ADAPTIVE_DRAFT: bool = config.get_bool("PHASE_ADAPTIVE_DRAFT")
+DRAFT_VOCAB_PATH: str = config.get_str("DRAFT_VOCAB") or ""
+REASONING_DRAFT_VOCAB_PATH: str = config.get_str("REASONING_DRAFT_VOCAB") or ""
+USE_MTP: bool = os.environ.get("ASCEND_USE_MTP", "1").strip().lower() not in ("0", "false", "off", "no")
+GDN_CHUNK_SIZE: int = int(os.environ.get("ASCEND_GDN_CHUNK", "64"))
+if os.environ.get("ASCEND_JIT_COMPILE", "0").strip().lower() in ("0", "false", "off", "no"):
+    torch.npu.set_compile_mode(jit_compile=False)
+PREFILL_CHUNK: int = int(os.environ.get("ASCEND_PREFILL_CHUNK", "2048"))
+
+TP_SIZE: int = config.get_int("TP_SIZE")
+TP_RANK: int = config.get_int("TP_RANK")
+
+VIT_THETA: float = 10000.0
+MROPE_SECTION: list[int] = [11, 11, 10]
+
+
+def _load_geometry(model_path: str) -> dict:
+    if not model_path or not (Path(model_path) / "config.json").is_file():
+        return dict(
+            HIDDEN=4096, INTER=12288, VOCAB=248320, N_LAYERS=32,
+            ATTN_LAYERS={3, 7, 11, 15, 19, 23, 27, 31},
+            Q_HEADS=16, KV_HEADS=4, HEAD_DIM=256, ROT_DIMS=64,
+            DN_KEY_HEADS=16, DN_VAL_HEADS=32, DN_DIM=128, DN_CONV=4,
+            ROPE_THETA=10_000_000.0, MODEL_MAX_POS=262144,
+        )
+    cfg = json.loads((Path(model_path) / "config.json").read_text(encoding="utf-8"))
+    lm = cfg.get("text_config", cfg)
+    layer_types = lm.get("layer_types") or []
+    attn_layers = {i for i, lt in enumerate(layer_types) if lt == "full_attention"}
+    rope = lm.get("rope_parameters") or {}
+    partial_rot = float(lm.get("partial_rotary_factor", rope.get("partial_rotary_factor", 0.25)))
+    return dict(
+        HIDDEN=int(lm["hidden_size"]),
+        INTER=int(lm["intermediate_size"]),
+        VOCAB=int(lm["vocab_size"]),
+        N_LAYERS=int(lm["num_hidden_layers"]),
+        ATTN_LAYERS=attn_layers,
+        Q_HEADS=int(lm["num_attention_heads"]),
+        KV_HEADS=int(lm["num_key_value_heads"]),
+        HEAD_DIM=int(lm["head_dim"]),
+        ROT_DIMS=int(round(lm["head_dim"] * partial_rot)),
+        DN_KEY_HEADS=int(lm["linear_num_key_heads"]),
+        DN_VAL_HEADS=int(lm["linear_num_value_heads"]),
+        DN_DIM=int(lm["linear_key_head_dim"]),
+        DN_CONV=int(lm["linear_conv_kernel_dim"]),
+        ROPE_THETA=float(rope.get("rope_theta", 10_000_000.0)),
+        MODEL_MAX_POS=int(lm.get("max_position_embeddings", 262144)),
+    )
+
+
+_geo = _load_geometry(MODEL_PATH)
+HIDDEN: int = _geo["HIDDEN"]
+INTER: int = _geo["INTER"]
+VOCAB: int = _geo["VOCAB"]
+N_LAYERS: int = _geo["N_LAYERS"]
+ATTN_LAYERS: set[int] = _geo["ATTN_LAYERS"]
+Q_HEADS: int = _geo["Q_HEADS"]
+KV_HEADS: int = _geo["KV_HEADS"]
+HEAD_DIM: int = _geo["HEAD_DIM"]
+ROT_DIMS: int = _geo["ROT_DIMS"]
+DN_KEY_HEADS: int = _geo["DN_KEY_HEADS"]
+DN_VAL_HEADS: int = _geo["DN_VAL_HEADS"]
+DN_DIM: int = _geo["DN_DIM"]
+DN_CONV: int = _geo["DN_CONV"]
+LOCAL_Q_HEADS: int = Q_HEADS // TP_SIZE
+LOCAL_KV_HEADS: int = KV_HEADS // TP_SIZE
+LOCAL_DN_KEY_HEADS: int = DN_KEY_HEADS // TP_SIZE
+LOCAL_DN_VAL_HEADS: int = DN_VAL_HEADS // TP_SIZE
+ROPE_THETA: float = _geo["ROPE_THETA"]
+TRAIN_LEN: int = config.get_int("TRAIN_LEN")
+MAX_LEN: int = config.get_int("MAX_LEN")
+
+
+def _ntk_theta(max_pos: int) -> float:
+    if max_pos <= TRAIN_LEN:
+        return ROPE_THETA
+    scale = max_pos / TRAIN_LEN
+    return ROPE_THETA * (scale ** (ROT_DIMS / (ROT_DIMS - 2)))
+
+
+RUNTIME_THETA: float = _ntk_theta(MAX_LEN)
+
+
+def _gumbel_argmax(logits: torch.Tensor) -> torch.Tensor:
+    """Sample from categorical(logits) using Gumbel-max trick (compatible with server.py)."""
+    u = torch.empty_like(logits, dtype=torch.float32).uniform_(1e-7, 1.0 - 1e-7)
+    g = -torch.log(-torch.log(u))
+    return (logits.float() + g).argmax(dim=-1)
+
+
+# ── M-RoPE helpers ───────────────────────────────────────────────────────────
+
+def build_rope(T: int, offset: int = 0, device: str | torch.device = DEVICE) -> tuple[torch.Tensor, torch.Tensor]:
+    half = ROT_DIMS // 2
+    inv_freq = 1.0 / (RUNTIME_THETA ** (torch.arange(0, half, device=device, dtype=torch.float32) / half))
+    t = torch.arange(offset, offset + T, device=device, dtype=torch.float32)
+    freqs = torch.cat([torch.outer(t, inv_freq)] * 2, dim=-1)
+    return freqs.cos().to(DTYPE), freqs.sin().to(DTYPE)
+
+
+def build_rope_mrope(position_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    device = position_ids.device
+    half = ROT_DIMS // 2
+    inv_freq = 1.0 / (RUNTIME_THETA ** (torch.arange(0, half, device=device, dtype=torch.float32) / half))
+    freqs = position_ids.float().unsqueeze(-1) * inv_freq.unsqueeze(0).unsqueeze(0)
+    freqs_t = freqs[0].clone()
+    for dim, offset in ((1, 1), (2, 2)):
+        length = MROPE_SECTION[dim] * 3
+        idx = list(range(offset, length, 3))
+        freqs_t[:, idx] = freqs[dim][:, idx]
+    full = torch.cat([freqs_t, freqs_t], dim=-1)
+    return full.cos().to(DTYPE), full.sin().to(DTYPE)
+
+
+def compute_prefill_position_ids(
+    input_ids: torch.Tensor,
+    grid_thw: torch.Tensor | None,
+    start_pos: int,
+    spatial_merge_size: int = 2,
+) -> torch.Tensor:
+    ids_list = getattr(input_ids, "_cpu_token_ids", None)
+    if ids_list is None:
+        ids_list = input_ids[0].tolist()
+    T = len(ids_list)
+    cpu_grid = getattr(grid_thw, "_cpu_grid", None) if grid_thw is not None else None
+    if cpu_grid is None and grid_thw is not None:
+        cpu_grid = grid_thw.tolist()
+    img_iter = iter(cpu_grid or [])
+
+    pos_cpu = torch.zeros(3, T, dtype=torch.long)
+    i, cur = 0, int(start_pos)
+    while i < T:
+        if ids_list[i] == st.VISION_START_ID:
+            pos_cpu[:, i] = cur
+            cur += 1
+            i += 1
+            thw = next(img_iter)
+            t_t, t_h, t_w = int(thw[0]), int(thw[1]) // spatial_merge_size, int(thw[2]) // spatial_merge_size
+            n_vis = t_t * t_h * t_w
+            pos_cpu[0, i : i + n_vis] = cur
+            h_pos = torch.arange(t_h, dtype=torch.long).repeat_interleave(t_w).repeat(t_t) + cur
+            w_pos = torch.arange(t_w, dtype=torch.long).repeat(t_h * t_t) + cur
+            pos_cpu[1, i : i + n_vis] = h_pos
+            pos_cpu[2, i : i + n_vis] = w_pos
+            i += n_vis
+            cur += max(t_h, t_w)
+        else:
+            pos_cpu[:, i] = cur
+            cur += 1
+            i += 1
+    pos = pos_cpu.to(input_ids.device)
+    pos._next_rope = cur
+    return pos
+
+
+# ── Weights ──────────────────────────────────────────────────────────────────
+
+class W:
+    """Plain namespace holding FRACTAL_NZ FP16 weights on Ascend NPU."""
+
+
+def _p1_norm(tensor: torch.Tensor, device: str | torch.device) -> torch.Tensor:
+    return (1.0 + tensor.float()).to(DTYPE).to(device)
+
+
+def _pad_and_nz(w_out_in: torch.Tensor, device: str | torch.device) -> torch.Tensor:
+    rows, cols = w_out_in.shape
+    pad_r = ((rows + 15) // 16) * 16 - rows
+    if pad_r > 0:
+        w_out_in = torch.cat([w_out_in, torch.zeros((pad_r, cols), dtype=w_out_in.dtype)], dim=0)
+    return ops.to_nz_weight(w_out_in, device)
+
+
+def _load_draft_shortlists(w: W, lm_cpu: torch.Tensor, device: str | torch.device) -> None:
+    w.draft_ids = None
+    w.draft_ids_cpu = None
+    w.draft_lm_nz = None
+    w.draft_k = 0
+    w.reason_draft_ids = None
+    w.reason_draft_ids_cpu = None
+    w.reason_draft_lm_nz = None
+    w.reason_draft_k = 0
+
+    def _load_one(path_str: str, label: str):
+        if config.is_disabled(path_str):
+            return None, None, None, 0
+        p = Path(path_str)
+        if not p.is_absolute():
+            p = config.ROOT / p
+        if not p.exists():
+            print(f"[NPU draft head] {label}: {p} not found — using full head", flush=True)
+            return None, None, None, 0
+        meta = json.loads(p.read_text(encoding="utf-8"))
+        ids = meta["ids"]
+        if meta.get("vocab") not in (None, VOCAB) or not ids or max(ids) >= VOCAB or min(ids) < 0:
+            return None, None, None, 0
+        idx_cpu = torch.tensor(ids, dtype=torch.long)
+        w_sub = lm_cpu.index_select(0, idx_cpu).to(DTYPE)
+        w_nz = _pad_and_nz(w_sub, device)
+        print(
+            f"[NPU draft head] {label}: K={len(ids)} ({w_sub.numel() * 2 / 1e6:.1f} MB vs {lm_cpu.numel() * 2 / 1e6:.0f} MB)",
+            flush=True,
+        )
+        return idx_cpu.to(device), idx_cpu.tolist(), w_nz, len(ids)
+
+    w.draft_ids, w.draft_ids_cpu, w.draft_lm_nz, w.draft_k = _load_one(DRAFT_VOCAB_PATH, "action")
+    w.reason_draft_ids, w.reason_draft_ids_cpu, w.reason_draft_lm_nz, w.reason_draft_k = _load_one(
+        REASONING_DRAFT_VOCAB_PATH, "reasoning"
+    )
+
+
+def _open_safetensors_index(model_dir: Path) -> tuple[dict[str, Path], dict[Path, object]]:
+    idx_file = model_dir / "model.safetensors.index.json"
+    if idx_file.is_file():
+        wm = json.loads(idx_file.read_text(encoding="utf-8"))["weight_map"]
+        key_to_path = {k: model_dir / v for k, v in wm.items()}
+    else:
+        key_to_path = {}
+        for shard in sorted(model_dir.glob("*.safetensors")):
+            with safe_open(str(shard), framework="pt", device="cpu") as f:
+                for k in f.keys():
+                    key_to_path[k] = shard
+    handles = {p: safe_open(str(p), framework="pt", device="cpu") for p in set(key_to_path.values())}
+    return key_to_path, handles
+
+
+def load_weights(
+    path: str | Path,
+    tp_rank: int | None = None,
+    tp_size: int | None = None,
+    device: str | torch.device = DEVICE,
+) -> W:
+    """Load Qwen3.5-9B / Lumine 2 checkpoint into Ascend 910 FRACTAL_NZ FP16."""
+    model_dir = Path(path)
+    tp_size = TP_SIZE if tp_size is None else int(tp_size)
+    tp_rank = TP_RANK if tp_rank is None else int(tp_rank)
+    if tp_size != 1:
+        raise NotImplementedError("Multi-card TP on Ascend NPU is reserved via tp_rank/tp_size hooks; currently tp_size=1")
+
+    key_to_path, handles = _open_safetensors_index(model_dir)
+
+    def get(key: str) -> torch.Tensor:
+        return handles[key_to_path[key]].get_tensor(key)
+
+    def has(key: str) -> bool:
+        return key in key_to_path
+
+    def to_dev(key: str) -> torch.Tensor:
+        return get(key).to(DTYPE).to(device)
+
+    def to_p1(key: str) -> torch.Tensor:
+        return _p1_norm(get(key), device)
+
+    def to_nz(key: str) -> torch.Tensor:
+        return ops.to_nz_weight(get(key), device)
+
+    w = W()
+    w.model_path = str(model_dir)
+    w.device = str(device)
+    w.tp_rank = tp_rank
+    w.tp_size = tp_size
+
+    print(
+        f"[NPU load] Loading weights from {model_dir} -> {device} (FP16 FRACTAL_NZ={ops.USE_FRACTAL_NZ}) ...",
+        flush=True,
+    )
+    w.embed = to_dev("model.language_model.embed_tokens.weight")
+    w.norm = to_p1("model.language_model.norm.weight")
+
+    lm_key = "lm_head.weight" if has("lm_head.weight") else "model.language_model.embed_tokens.weight"
+    lm_cpu = get(lm_key)
+    w.lm_nz = ops.to_nz_weight(lm_cpu, device)
+    _load_draft_shortlists(w, lm_cpu, device)
+    w._lm_cpu_temp = lm_cpu
+
+    w.layers = []
+    for i in range(N_LAYERS):
+        lp = f"model.language_model.layers.{i}."
+        lw = W()
+        lw.norm1 = to_p1(lp + "input_layernorm.weight")
+        lw.norm2 = to_p1(lp + "post_attention_layernorm.weight")
+
+        gate_w = get(lp + "mlp.gate_proj.weight")
+        up_w = get(lp + "mlp.up_proj.weight")
+        lw.gateup_nz = ops.to_nz_weight(torch.cat([gate_w, up_w], dim=0), device)
+        del gate_w, up_w
+        lw.down_nz = to_nz(lp + "mlp.down_proj.weight")
+
+        if i in ATTN_LAYERS:
+            ap = lp + "self_attn."
+            qw = get(ap + "q_proj.weight")
+            kw = get(ap + "k_proj.weight")
+            vw = get(ap + "v_proj.weight")
+            lw.qkv_nz = ops.to_nz_weight(torch.cat([qw, kw, vw], dim=0), device)
+            del qw, kw, vw
+            lw.o_nz = to_nz(ap + "o_proj.weight")
+            lw.qn = to_p1(ap + "q_norm.weight")
+            lw.kn = to_p1(ap + "k_norm.weight")
+        else:
+            dp = lp + "linear_attn."
+            cw = get(dp + "conv1d.weight").squeeze(1).to(DTYPE).to(device).contiguous()
+            lw.conv_w = cw
+            lw.conv_w_taps = tuple(cw[:, tap].contiguous().view(1, 1, -1) for tap in range(4))
+            lw.A_log = get(dp + "A_log").to(DTYPE).to(device).contiguous()
+            lw.dt = get(dp + "dt_bias").to(DTYPE).to(device).contiguous()
+            lw.normw = to_dev(dp + "norm.weight")
+            qkv_w = get(dp + "in_proj_qkv.weight")
+            z_w = get(dp + "in_proj_z.weight")
+            b_w = get(dp + "in_proj_b.weight")
+            a_w = get(dp + "in_proj_a.weight")
+            lw.in_split = (int(qkv_w.shape[0]), int(z_w.shape[0]), int(b_w.shape[0]))
+            lw.in_nz = ops.to_nz_weight(torch.cat([qkv_w, z_w, b_w, a_w], dim=0), device)
+            del qkv_w, z_w, b_w, a_w
+            lw.out_nz = to_nz(dp + "out_proj.weight")
+        w.layers.append(lw)
+
+    mp = "mtp."
+    if has(mp + "fc.weight"):
+        ap = mp + "layers.0.self_attn."
+        w.mtp = W()
+        w.mtp.pre_fc_norm_h = to_p1(mp + "pre_fc_norm_hidden.weight")
+        w.mtp.pre_fc_norm_e = to_p1(mp + "pre_fc_norm_embedding.weight")
+        w.mtp.fc_nz = to_nz(mp + "fc.weight")
+        w.mtp.norm1 = to_p1(mp + "layers.0.input_layernorm.weight")
+        w.mtp.norm2 = to_p1(mp + "layers.0.post_attention_layernorm.weight")
+        mq = get(ap + "q_proj.weight")
+        mk = get(ap + "k_proj.weight")
+        mv = get(ap + "v_proj.weight")
+        w.mtp.qkv_nz = ops.to_nz_weight(torch.cat([mq, mk, mv], dim=0), device)
+        del mq, mk, mv
+        w.mtp.o_nz = to_nz(ap + "o_proj.weight")
+        w.mtp.qn = to_p1(ap + "q_norm.weight")
+        w.mtp.kn = to_p1(ap + "k_norm.weight")
+        mg = get(mp + "layers.0.mlp.gate_proj.weight")
+        mu = get(mp + "layers.0.mlp.up_proj.weight")
+        w.mtp.gateup_nz = ops.to_nz_weight(torch.cat([mg, mu], dim=0), device)
+        del mg, mu
+        w.mtp.down_nz = to_nz(mp + "layers.0.mlp.down_proj.weight")
+        w.mtp.norm = to_p1(mp + "norm.weight")
+    else:
+        w.mtp = None
+
+    vp = "model.visual."
+    if any(k.startswith(vp) for k in key_to_path):
+        vcfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8")).get("vision_config", {})
+        w.vit = W()
+        w.vit.hidden = int(vcfg["hidden_size"])
+        w.vit.heads = int(vcfg["num_heads"])
+        w.vit.depth = int(vcfg["depth"])
+        w.vit.merge = int(vcfg["spatial_merge_size"])
+        patch_raw = get(vp + "patch_embed.proj.weight").flatten(1)
+        w.vit.patch_in_dim = int(patch_raw.shape[1])
+        w.vit.patch_w = ops.to_nz_weight(patch_raw, device)
+        del patch_raw
+        w.vit.patch_b = to_dev(vp + "patch_embed.proj.bias")
+        w.vit.pos_emb = to_dev(vp + "pos_embed.weight")
+        w.vit.blocks = []
+        for i in range(w.vit.depth):
+            bp = vp + f"blocks.{i}."
+            vb = W()
+            vb.n1w = get(bp + "norm1.weight").float().to(device)
+            vb.n1b = get(bp + "norm1.bias").float().to(device)
+            vb.n2w = get(bp + "norm2.weight").float().to(device)
+            vb.n2b = get(bp + "norm2.bias").float().to(device)
+            vb.qkv_nz = to_nz(bp + "attn.qkv.weight")
+            vb.qkv_b = to_dev(bp + "attn.qkv.bias")
+            vb.proj_nz = to_nz(bp + "attn.proj.weight")
+            vb.proj_b = to_dev(bp + "attn.proj.bias")
+            vb.fc1_nz = to_nz(bp + "mlp.linear_fc1.weight")
+            vb.fc1_b = to_dev(bp + "mlp.linear_fc1.bias")
+            vb.fc2_nz = to_nz(bp + "mlp.linear_fc2.weight")
+            vb.fc2_b = to_dev(bp + "mlp.linear_fc2.bias")
+            w.vit.blocks.append(vb)
+        mp2 = vp + "merger."
+        w.vit.mn_w = get(mp2 + "norm.weight").float().to(device)
+        w.vit.mn_b = get(mp2 + "norm.bias").float().to(device)
+        w.vit.mfc1_nz = to_nz(mp2 + "linear_fc1.weight")
+        w.vit.mfc1_b = to_dev(mp2 + "linear_fc1.bias")
+        w.vit.mfc2_nz = to_nz(mp2 + "linear_fc2.weight")
+        w.vit.mfc2_b = to_dev(mp2 + "linear_fc2.bias")
+    else:
+        w.vit = None
+
+    handles.clear()
+    gc.collect()
+    mem_gb = torch.npu.memory_allocated(device) / (1024 ** 3)
+    print(f"[NPU load] Complete! NPU memory allocated: {mem_gb:.2f} GiB", flush=True)
+    return w
+
+
+# ── ViT Vision Encoder ───────────────────────────────────────────────────────
+
+_VIT_CACHE_MAX = 4
+_vit_rope_cache: dict = {}
+_vit_pos_cache: dict = {}
+
+
+def _vit_cache_put(cache: dict, key, value):
+    if len(cache) >= _VIT_CACHE_MAX:
+        cache.clear()
+    cache[key] = value
+    return value
+
+
+def _vit_pos_embed(H: int, W_grid: int, vit_w: W) -> torch.Tensor:
+    key = (H, W_grid, vit_w.pos_emb.device)
+    hit = _vit_pos_cache.get(key)
+    if hit is not None:
+        return hit
+    M = vit_w.merge
+    grid_sz = int(vit_w.pos_emb.shape[0] ** 0.5)
+    pos = vit_w.pos_emb.reshape(1, grid_sz, grid_sz, vit_w.hidden).permute(0, 3, 1, 2)
+    pos = F.interpolate(pos.float(), size=(H, W_grid), mode="bilinear", align_corners=True).to(DTYPE)
+    pos = pos.permute(0, 2, 3, 1).reshape(H * W_grid, vit_w.hidden)
+    pos = pos.reshape(H // M, M, W_grid // M, M, vit_w.hidden).permute(0, 2, 1, 3, 4).reshape(H * W_grid, vit_w.hidden)
+    return _vit_cache_put(_vit_pos_cache, key, pos.contiguous())
+
+
+def _vit_rope(H: int, W_grid: int, vit_w: W) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (H, W_grid, vit_w.pos_emb.device)
+    hit = _vit_rope_cache.get(key)
+    if hit is not None:
+        return hit
+    dev = vit_w.pos_emb.device
+    hdim = vit_w.hidden // vit_w.heads
+    M = vit_w.merge
+    half = hdim // 2
+    inv = 1.0 / (VIT_THETA ** (torch.arange(0, half, 2, device=dev, dtype=torch.float32) / half))
+    hpos = torch.arange(H, device=dev).unsqueeze(1).expand(H, W_grid)
+    hpos = hpos.reshape(H // M, M, W_grid // M, M).permute(0, 2, 1, 3).flatten()
+    wpos = torch.arange(W_grid, device=dev).unsqueeze(0).expand(H, W_grid)
+    wpos = wpos.reshape(H // M, M, W_grid // M, M).permute(0, 2, 1, 3).flatten()
+    fh = torch.outer(hpos.float(), inv)
+    fw = torch.outer(wpos.float(), inv)
+    freqs = torch.cat([fh, fw], dim=-1)
+    freqs = torch.cat([freqs, freqs], dim=-1)
+    val = (freqs.cos().to(DTYPE).contiguous(), freqs.sin().to(DTYPE).contiguous())
+    return _vit_cache_put(_vit_rope_cache, key, val)
+
+
+def _vit_apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    half = x.shape[-1] // 2
+    c = cos.unsqueeze(1)
+    s = sin.unsqueeze(1)
+    x_rot = torch.cat([-x[..., half:], x[..., :half]], dim=-1)
+    return x * c + x_rot * s
+
+
+def _vit_block(x: torch.Tensor, vb: W, cos: torch.Tensor, sin: torch.Tensor, vit_w: W) -> torch.Tensor:
+    N = x.shape[0]
+    H = vit_w.heads
+    HD = vit_w.hidden // H
+
+    h = F.layer_norm(x.float(), [vit_w.hidden], vb.n1w, vb.n1b, eps=1e-6).to(DTYPE)
+    qkv = ops.nz_linear(h, vb.qkv_nz, vb.qkv_b).view(N, 3, H, HD)
+    q, k, v = qkv[:, 0], qkv[:, 1], qkv[:, 2]
+    q = _vit_apply_rope(q, cos, sin)
+    k = _vit_apply_rope(k, cos, sin)
+
+    q_b = q.transpose(0, 1).unsqueeze(0)
+    k_b = k.transpose(0, 1).unsqueeze(0)
+    v_b = v.transpose(0, 1).unsqueeze(0)
+    attn = F.scaled_dot_product_attention(q_b, k_b, v_b, is_causal=False)
+    attn = attn.squeeze(0).transpose(0, 1).reshape(N, vit_w.hidden)
+    x = x + ops.nz_linear(attn, vb.proj_nz, vb.proj_b)
+
+    h2 = F.layer_norm(x.float(), [vit_w.hidden], vb.n2w, vb.n2b, eps=1e-6).to(DTYPE)
+    fc1 = F.gelu(ops.nz_linear(h2, vb.fc1_nz, vb.fc1_b), approximate="tanh")
+    x = x + ops.nz_linear(fc1, vb.fc2_nz, vb.fc2_b)
+    return x
+
+
+@torch.inference_mode()
+def vit_forward(pixel_values: torch.Tensor, grid_thw: torch.Tensor, vit_w: W) -> torch.Tensor:
+    M = vit_w.merge
+    x = ops.nz_linear(pixel_values.to(DTYPE), vit_w.patch_w, vit_w.patch_b)
+
+    outputs = []
+    offset = 0
+    cpu_grid = getattr(grid_thw, "_cpu_grid", None)
+    grid_rows = cpu_grid if cpu_grid is not None else grid_thw.tolist()
+    for (T, H, W_grid) in grid_rows:
+        T, H, W_grid = int(T), int(H), int(W_grid)
+        n = T * H * W_grid
+        xi = x[offset : offset + n]
+
+        pos = _vit_pos_embed(H, W_grid, vit_w)
+        xi = (xi.reshape(T, H * W_grid, vit_w.hidden) + pos.unsqueeze(0)).reshape(n, vit_w.hidden)
+
+        cos, sin = _vit_rope(H, W_grid, vit_w)
+        if T > 1:
+            cos = cos.repeat(T, 1)
+            sin = sin.repeat(T, 1)
+
+        for vb in vit_w.blocks:
+            xi = _vit_block(xi, vb, cos, sin, vit_w)
+
+        xi = F.layer_norm(xi.float(), [vit_w.hidden], vit_w.mn_w, vit_w.mn_b, eps=1e-6).to(DTYPE)
+        xi = xi.view(T * (H // M) * (W_grid // M), M * M * vit_w.hidden)
+        xi = F.gelu(ops.nz_linear(xi, vit_w.mfc1_nz, vit_w.mfc1_b), approximate="tanh")
+        xi = ops.nz_linear(xi, vit_w.mfc2_nz, vit_w.mfc2_b)
+        outputs.append(xi)
+        offset += n
+
+    return torch.cat(outputs, dim=0) if len(outputs) > 1 else outputs[0]
+
+
+# ── Per-request cursor state ─────────────────────────────────────────────────
+
+class Req:
+    """Tracks KV slot cursor `pos` and M-RoPE position cursor `rope_pos` independently."""
+
+    def __init__(self):
+        self.pos: int = 0
+        self.rope_pos: int = 0
+
+
+def _insert_vision(x: torch.Tensor, input_ids: torch.Tensor, vis: torch.Tensor, image_pad_id: int) -> None:
+    mask = input_ids[0] == image_pad_id
+    idx = mask.nonzero(as_tuple=True)[0]
+    if idx.numel() != vis.shape[0]:
+        raise RuntimeError(f"Vision token count mismatch: {idx.numel()} pads vs {vis.shape[0]} embeds")
+    x[0, idx, :] = vis
+
+
+# ── Ascend 910 Executor (GraphExecutor Drop-in) ──────────────────────────────
+
+class AscendExecutor:
+    """Single-session SASH executor for Huawei Ascend 910 (d801)."""
+
+    def __init__(self, w: W, max_len: int = MAX_LEN, tp_ctx=None, run_setup_graph: bool = True):
+        self.w = w
+        self.device = torch.device(w.device)
+        self.max_len = int(max_len)
+        self.mtp_max_len = int(MTP_KV_LEN)
+        self.tp_size = int(getattr(w, "tp_size", 1))
+        self.tp_rank = int(getattr(w, "tp_rank", 0))
+        self.tp_ctx = tp_ctx
+        self._tp2_coord = None
+
+        self.arch = SimpleNamespace(arch_name="Ascend910-d801-dav-c100", decode_nsplit=1)
+        self.kv_backend = SimpleNamespace(kind="ascend_bnsd_fp16")
+        self._sm90_kv_dtype = "ascend_fp16"
+        self._sm90_fp8_nsplit = None
+
+        self.reasoning_temperature = float(config.get_float("REASONING_TEMPERATURE"))
+        self.action_temperature = float(config.get_float("ACTION_TEMPERATURE"))
+        self.reasoning_top_p = float(config.get_float("REASONING_TOP_P"))
+        self.action_top_p = float(config.get_float("ACTION_TOP_P"))
+        mtp_hops = config.get_int("MTP_REASONING_HOPS")
+        self.mtp_reasoning_hops = mtp_hops if mtp_hops in (2, 3) else 2
+        self.use_mtp = bool(USE_MTP and w.mtp is not None)
+
+        self.action_only_enabled = False
+        self.action_only_forbidden_ids = torch.tensor(FORBIDDEN_IDS, dtype=torch.long, device=self.device)
+        self.temperature_phase = torch.zeros((), dtype=torch.bool, device=self.device)
+        self._phase_cpu = False
+        self._phase_before_confirm = False
+
+        lm_cpu_temp = getattr(w, "_lm_cpu_temp", None)
+        if config.get_bool("ACTION_GRAMMAR") and getattr(w, "model_path", ""):
+            self.action_grammar: NpuActionGrammar | None = make_npu_grammar(
+                w.model_path, VOCAB, lm_cpu_temp, self.device
+            )
+        else:
+            self.action_grammar = None
+        if hasattr(w, "_lm_cpu_temp"):
+            delattr(w, "_lm_cpu_temp")
+            gc.collect()
+        self.mtp_action_grammar = bool(config.get_bool("MTP_ACTION_GRAMMAR") and self.action_grammar is not None)
+
+        self.kc: dict[int, torch.Tensor] = {}
+        self.vc: dict[int, torch.Tensor] = {}
+        for i in ATTN_LAYERS:
+            self.kc[i] = torch.zeros((1, LOCAL_KV_HEADS, self.max_len, HEAD_DIM), dtype=DTYPE, device=self.device)
+            self.vc[i] = torch.zeros((1, LOCAL_KV_HEADS, self.max_len, HEAD_DIM), dtype=DTYPE, device=self.device)
+
+        dn_dim_total = LOCAL_DN_KEY_HEADS * DN_DIM * 2 + LOCAL_DN_VAL_HEADS * DN_DIM
+        self.dn: dict[int, list[torch.Tensor]] = {}
+        for i in range(N_LAYERS):
+            if i not in ATTN_LAYERS:
+                conv = torch.zeros((1, DN_CONV - 1, dn_dim_total), dtype=DTYPE, device=self.device)
+                conv_buf = torch.zeros((1, DN_CONV - 1 + 4, dn_dim_total), dtype=DTYPE, device=self.device)
+                rec = torch.zeros((1, LOCAL_DN_VAL_HEADS, DN_DIM, DN_DIM), dtype=torch.float32, device=self.device)
+                rec0 = torch.empty_like(rec)
+                rec1 = torch.empty_like(rec)
+                rec2 = torch.empty_like(rec)
+                self.dn[i] = [conv, rec, rec0, rec1, rec2, conv_buf]
+
+        dn_vals = [self.dn[i] for i in sorted(self.dn)]
+        self._conv_list = [d[0] for d in dn_vals]
+        self._rec_in_list = [d[1] for d in dn_vals]
+        self._rec_srcs = [[d[2] for d in dn_vals], [d[3] for d in dn_vals], [d[4] for d in dn_vals]]
+        self._conv_buf_list = [d[5] for d in dn_vals]
+
+        self.mtp_kc = torch.zeros((1, LOCAL_KV_HEADS, self.mtp_max_len, HEAD_DIM), dtype=DTYPE, device=self.device)
+        self.mtp_vc = torch.zeros((1, LOCAL_KV_HEADS, self.mtp_max_len, HEAD_DIM), dtype=DTYPE, device=self.device)
+
+        self.kv_seq = torch.zeros(1, dtype=torch.int32, device=self.device)
+        self.mtp_seq = torch.zeros(1, dtype=torch.int32, device=self.device)
+        self._kv_seq_cpu: int = 0
+        self._mtp_seq_cpu: int = 0
+
+        self.rope_cos, self.rope_sin = build_rope(self.max_len, offset=0, device=self.device)
+
+        self._prefill_hidden = torch.zeros((1, 1, HIDDEN), dtype=DTYPE, device=self.device)
+        self._mtp_prefill_pending: bool = False
+        self._mtp_prefill_pos: int = 0
+        self._mtp_prefill_rope_pos: int = 0
+        self._mtp_hidden_cur: torch.Tensor | None = None
+        self._mtp_grammar_state_cur: int = 0
+        self._prev_mtp_logits = None
+        self._next_draft_id: int | None = None
+
+        self.tail_unbacked: bool = False
+        self.last_finish_reason: str = "stop"
+        self._step_kv_rows: int = 0
+        self._last_step_accept_count: int | None = None
+        self._last_step_chain_entries: int = 2
+        self._last_step_drafts: int = 3
+        self._slot_accept_rates: list[float] = [0.0, 0.0, 0.0]
+        self._phase_decode_timer = None
+        self._mtp_phase_metrics = None
+        self._last_decode_steps: int = 0
+        self._last_emitted_tokens: int = 0
+
+        self._last_turn_vision = None
+        self._next_prefill_vision_embeds = None
+        self._next_prefill_skip_lm_head: bool = False
+        self._next_prefill_mtp_cap: int | None = None
+        self._reasoning_checkpoint = None
+        self._decode_start_checkpoint = None
+        self._decode_start_buffers = None
+
+        mem_gb = torch.npu.memory_allocated(self.device) / (1024 ** 3)
+        print(
+            f"[AscendExecutor] Ready on {self.device}: max_len={self.max_len}, "
+            f"mtp_max_len={self.mtp_max_len}, use_mtp={self.use_mtp}, "
+            f"sparse_grammar={bool(self.action_grammar and self.action_grammar.sparse_head)}, "
+            f"HBM={mem_gb:.2f} GiB",
+            flush=True,
+        )
+
+    def set_action_only(self, enabled: bool) -> None:
+        self.action_only_enabled = bool(enabled)
+
+    def mask_action_only_logits(self, logits: torch.Tensor) -> torch.Tensor:
+        if self.action_only_enabled:
+            logits = logits.clone()
+            logits.index_fill_(-1, self.action_only_forbidden_ids, -1e30)
+        return logits
+
+    def _advance_phase(self, phase: bool, token_id: int) -> bool:
+        if token_id == st.THOUGHT_START_ID:
+            return True
+        if token_id in st.PHASE_CLOSE_IDS:
+            return False
+        return phase
+
+    def _set_kv_seq(self, val: int) -> None:
+        self._kv_seq_cpu = int(val)
+        self.kv_seq.fill_(self._kv_seq_cpu)
+
+    def _set_mtp_seq(self, val: int) -> None:
+        self._mtp_seq_cpu = int(val)
+        self.mtp_seq.fill_(self._mtp_seq_cpu)
+
+    def _rope_at(self, pos: int, T: int) -> tuple[torch.Tensor, torch.Tensor]:
+        N = self.rope_cos.shape[0]
+        idx = pos % N
+        if idx + T <= N:
+            return self.rope_cos[idx : idx + T], self.rope_sin[idx : idx + T]
+        tail = N - idx
+        return (
+            torch.cat([self.rope_cos[idx:], self.rope_cos[: T - tail]], dim=0),
+            torch.cat([self.rope_sin[idx:], self.rope_sin[: T - tail]], dim=0),
+        )
+
+    def _restore_slot(self, slot_idx: int) -> None:
+        for dst, src in zip(self._rec_in_list, self._rec_srcs[slot_idx]):
+            dst.copy_(src)
+        s0 = slot_idx + 1
+        s1 = s0 + (DN_CONV - 1)
+        for dst, buf in zip(self._conv_list, self._conv_buf_list):
+            dst.copy_(buf[:, s0:s1, :])
+
+    @torch.inference_mode()
+    def reset(self, req: Req | None = None) -> None:
+        self._set_kv_seq(0)
+        self._set_mtp_seq(0)
+        for c in self._conv_list:
+            c.zero_()
+        for r in self._rec_in_list:
+            r.zero_()
+        self._mtp_prefill_pending = False
+        self._mtp_hidden_cur = None
+        self._prev_mtp_logits = None
+        self._next_draft_id = None
+        self._step_kv_rows = 0
+        self._last_step_accept_count = None
+        self.tail_unbacked = False
+        self._phase_cpu = False
+        self._phase_before_confirm = False
+        self.temperature_phase.zero_()
+        self._last_turn_vision = None
+        self._reasoning_checkpoint = None
+        self._decode_start_checkpoint = None
+        if self.action_grammar is not None:
+            self.action_grammar.reset()
+        if req is not None:
+            req.pos = 0
+            req.rope_pos = 0
+
+    @torch.inference_mode()
+    def snapshot_reasoning_state(self, req: Req) -> dict:
+        ckpt = {
+            "kv_seq": self._kv_seq_cpu,
+            "mtp_seq": self._mtp_seq_cpu,
+            "mtp_seq_cpu": self._mtp_seq_cpu,
+            "pos": int(req.pos),
+            "rope_pos": int(req.rope_pos),
+            "conv": [c.clone() for c in self._conv_list],
+            "rec_in": [r.clone() for r in self._rec_in_list],
+        }
+        self._reasoning_checkpoint = ckpt
+        return ckpt
+
+    @torch.inference_mode()
+    def restore_reasoning_state(self, req: Req, checkpoint: dict | None = None) -> dict:
+        if checkpoint is None:
+            checkpoint = self._reasoning_checkpoint
+        if checkpoint is None:
+            raise RuntimeError("No reasoning state checkpoint available to restore")
+        self._set_kv_seq(checkpoint["kv_seq"])
+        self._set_mtp_seq(checkpoint["mtp_seq"])
+        req.pos = int(checkpoint["pos"])
+        req.rope_pos = int(checkpoint["rope_pos"])
+        for dst, src in zip(self._conv_list, checkpoint["conv"]):
+            dst.copy_(src)
+        for dst, src in zip(self._rec_in_list, checkpoint["rec_in"]):
+            dst.copy_(src)
+        self._mtp_prefill_pending = False
+        self._mtp_hidden_cur = None
+        self._prev_mtp_logits = None
+        self._next_draft_id = None
+        self._step_kv_rows = 0
+        self._last_step_accept_count = None
+        self.tail_unbacked = False
+        self._phase_cpu = False
+        self._phase_before_confirm = False
+        self.temperature_phase.zero_()
+        if self.action_grammar is not None:
+            self.action_grammar.reset()
+        return checkpoint
+
+    @torch.inference_mode()
+    def snapshot_decode_start(self, req: Req) -> dict:
+        if (
+            not self._mtp_prefill_pending
+            or req.pos != self._mtp_prefill_pos
+            or req.rope_pos != self._mtp_prefill_rope_pos
+        ):
+            raise RuntimeError("Decode checkpoint requires a fresh prefill boundary")
+        live = [
+            *self._conv_list,
+            *self._rec_in_list,
+            self.mtp_kc[:, :, -2:, :],
+            self.mtp_vc[:, :, -2:, :],
+        ]
+        if self._decode_start_buffers is None:
+            self._decode_start_buffers = [torch.empty_like(t) for t in live]
+        for dst, src in zip(self._decode_start_buffers, live):
+            dst.copy_(src)
+        ckpt = {
+            "buffers": self._decode_start_buffers,
+            "kv_seq": self._kv_seq_cpu,
+            "mtp_seq": self._mtp_seq_cpu,
+            "pos": int(req.pos),
+            "rope_pos": int(req.rope_pos),
+            "mtp_prefill_pending": self._mtp_prefill_pending,
+            "mtp_prefill_pos": self._mtp_prefill_pos,
+            "mtp_prefill_rope_pos": self._mtp_prefill_rope_pos,
+            "step_kv_rows": self._step_kv_rows,
+            "tail_unbacked": self.tail_unbacked,
+        }
+        self._decode_start_checkpoint = ckpt
+        return ckpt
+
+    @torch.inference_mode()
+    def restore_decode_start(self, req: Req, checkpoint: dict) -> None:
+        if checkpoint is not self._decode_start_checkpoint:
+            raise RuntimeError("Decode checkpoint is stale or belongs to another executor")
+        live = [
+            *self._conv_list,
+            *self._rec_in_list,
+            self.mtp_kc[:, :, -2:, :],
+            self.mtp_vc[:, :, -2:, :],
+        ]
+        for dst, src in zip(live, checkpoint["buffers"]):
+            dst.copy_(src)
+        self._set_kv_seq(checkpoint["kv_seq"])
+        self._set_mtp_seq(checkpoint["mtp_seq"])
+        req.pos = int(checkpoint["pos"])
+        req.rope_pos = int(checkpoint["rope_pos"])
+        self._mtp_prefill_pending = checkpoint["mtp_prefill_pending"]
+        self._mtp_prefill_pos = checkpoint["mtp_prefill_pos"]
+        self._mtp_prefill_rope_pos = checkpoint["mtp_prefill_rope_pos"]
+        self._step_kv_rows = checkpoint["step_kv_rows"]
+        self.tail_unbacked = checkpoint["tail_unbacked"]
+        self._mtp_hidden_cur = None
+        self._prev_mtp_logits = None
+        self._next_draft_id = None
+
+    def _spinback_factors(self, rope_count: int) -> tuple[torch.Tensor, torch.Tensor]:
+        half = ROT_DIMS // 2
+        inv_freq = 1.0 / (RUNTIME_THETA ** (torch.arange(0, half, device=self.device, dtype=torch.float32) / half))
+        angle = float(rope_count) * inv_freq
+        return angle.cos().repeat(2), angle.sin().repeat(2)
+
+    @torch.inference_mode()
+    def evict_mtp_span(self, offset: int, mtp_count: int, rope_count: int, _sync_tp2: bool = True) -> bool:
+        seq = self._mtp_seq_cpu
+        if offset < 0 or mtp_count < 0 or offset + mtp_count > seq or rope_count < 0:
+            return False
+        new_seq = seq - mtp_count
+        if new_seq > offset:
+            if mtp_count:
+                self.mtp_kc[:, :, offset:new_seq, :].copy_(
+                    self.mtp_kc[:, :, offset + mtp_count : seq, :].clone()
+                )
+                self.mtp_vc[:, :, offset:new_seq, :].copy_(
+                    self.mtp_vc[:, :, offset + mtp_count : seq, :].clone()
+                )
+            if rope_count:
+                cos_c, sin_c = self._spinback_factors(rope_count)
+                ops.spin_back_k_cache_bnsd(self.mtp_kc, offset, new_seq, cos_c, sin_c, rot_dims=ROT_DIMS)
+        self._set_mtp_seq(new_seq)
+        return True
+
+    @torch.inference_mode()
+    def evict_oldest_mtp(self, mtp_count: int, rope_count: int) -> None:
+        if mtp_count < 0:
+            return
+        self.evict_mtp_span(0, min(mtp_count, self._mtp_seq_cpu), rope_count)
+
+    @torch.inference_mode()
+    def evict_turn_span(
+        self,
+        req: Req,
+        evict_count: int,
+        offset: int,
+        rope_count: int | None = None,
+        mtp_count: int | None = None,
+        mtp_offset: int = 0,
+    ) -> bool:
+        seq = int(req.pos)
+        if rope_count is None:
+            rope_count = evict_count
+        invalid = (
+            offset < 0
+            or evict_count < 0
+            or offset + evict_count > seq
+            or rope_count < 0
+            or req.pos < evict_count
+            or req.rope_pos < rope_count
+        )
+        if mtp_count is not None:
+            invalid = invalid or (mtp_offset < 0 or mtp_count < 0 or mtp_offset + mtp_count > self._mtp_seq_cpu)
+        if invalid:
+            print(f"[NPU evict] skip: seq={seq} offset={offset} evict_count={evict_count}", flush=True)
+            return False
+
+        if mtp_count is None:
+            self._set_mtp_seq(0)
+        else:
+            self.evict_mtp_span(mtp_offset, mtp_count, rope_count)
+
+        new_seq = seq - evict_count
+        cos_c = sin_c = None
+        if rope_count and new_seq > offset:
+            cos_c, sin_c = self._spinback_factors(rope_count)
+
+        for i in ATTN_LAYERS:
+            if evict_count and new_seq > offset:
+                self.kc[i][:, :, offset:new_seq, :].copy_(
+                    self.kc[i][:, :, offset + evict_count : seq, :].clone()
+                )
+                self.vc[i][:, :, offset:new_seq, :].copy_(
+                    self.vc[i][:, :, offset + evict_count : seq, :].clone()
+                )
+            if cos_c is not None:
+                ops.spin_back_k_cache_bnsd(self.kc[i], offset, new_seq, cos_c, sin_c, rot_dims=ROT_DIMS)
+
+        self._set_kv_seq(new_seq)
+        req.pos -= evict_count
+        req.rope_pos -= rope_count
+        return True
+
+    @torch.inference_mode()
+    def evict_oldest_turn(
+        self,
+        req: Req,
+        evict_count: int,
+        offset: int,
+        rope_count: int | None = None,
+        mtp_count: int | None = None,
+    ) -> bool:
+        return self.evict_turn_span(
+            req, evict_count, offset, rope_count=rope_count, mtp_count=mtp_count, mtp_offset=0
+        )
+
+    @torch.inference_mode()
+    def truncate_step(self, req: Req, keep: int) -> None:
+        if keep < 1 or keep > self._step_kv_rows:
+            return
+        drop = self._step_kv_rows - keep
+        if drop > 0:
+            self._set_kv_seq(self._kv_seq_cpu - drop)
+            req.pos -= drop
+            req.rope_pos -= drop
+            if keep < 4 and self.use_mtp:
+                self._restore_slot(keep - 1)
+        if MTP_ROLLBACK and self._last_step_accept_count is not None:
+            idx = max(keep - 2, 0)
+            acc_kept = min(self._last_step_accept_count, self._last_step_chain_entries)
+            drop_mtp = max(0, acc_kept - idx - 1) + 1
+            if drop_mtp > 0:
+                self._set_mtp_seq(max(0, self._mtp_seq_cpu - drop_mtp))
+            self._last_step_accept_count = None
+        self._step_kv_rows = keep
+
+    def turn_tail_ids(self, tail: int | None, already_closed: bool) -> torch.Tensor:
+        ids = [] if tail is None else [int(tail)]
+        if not already_closed:
+            ids.append(st.IM_END_ID)
+        ids.append(st.NEWLINE_ID)
+        t = torch.tensor([ids], dtype=torch.long, device=self.device)
+        t._cpu_token_ids = ids
+        return t
+
+    def _prefill_chunk(
+        self,
+        x: torch.Tensor,
+        rope_cos: torch.Tensor,
+        rope_sin: torch.Tensor,
+        kv_start: int,
+    ) -> torch.Tensor:
+        B, T, _ = x.shape
+        qk_inner = LOCAL_DN_KEY_HEADS * DN_DIM
+        v_inner = LOCAL_DN_VAL_HEADS * DN_DIM
+        gdn_scale = DN_DIM ** -0.5
+
+        for i, lw in enumerate(self.w.layers):
+            h = ops.gemma_rms_norm(x, lw.norm1)
+            if i in ATTN_LAYERS:
+                qkv = ops.nz_linear(h, lw.qkv_nz)
+                q, k, v, gate = ops.qk_norm_rope(
+                    qkv, lw.qn, lw.kn, rope_cos, rope_sin,
+                    q_heads=LOCAL_Q_HEADS, kv_heads=LOCAL_KV_HEADS, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
+                )
+                attn_out = ops.gqa_prefill_attn(q, k, v, self.kc[i], self.vc[i], kv_start)
+                gated = attn_out.reshape(B, T, -1) * torch.sigmoid(gate)
+                x = x + ops.nz_linear(gated, lw.o_nz)
+            else:
+                in_out = ops.nz_linear(h, lw.in_nz)
+                iqkv, iz, ib = lw.in_split
+                qkv, z, b, a = in_out.split([iqkv, iz, ib, ib], dim=-1)
+                conv_state, rec_state = self.dn[i][0], self.dn[i][1]
+                qkv_conv = ops.causal_conv1d_prefill(qkv, conv_state, lw.conv_w_taps)
+                q_raw, k_raw, v_raw = qkv_conv.split([qk_inner, qk_inner, v_inner], dim=-1)
+                q_g = q_raw.view(B, T, LOCAL_DN_KEY_HEADS, DN_DIM)
+                k_g = k_raw.view(B, T, LOCAL_DN_KEY_HEADS, DN_DIM)
+                v_g = v_raw.view(B, T, LOCAL_DN_VAL_HEADS, DN_DIM)
+                gdn_out = ops.gdn_prefill_chunked(
+                    lw.A_log, a, b, lw.dt, q_g, k_g, v_g, rec_state,
+                    scale=gdn_scale, chunk_size=GDN_CHUNK_SIZE,
+                )
+                z4d = z.view(B, T, LOCAL_DN_VAL_HEADS, DN_DIM)
+                gated = ops.plain_rms_norm_gated(gdn_out, z4d, lw.normw).reshape(B, T, v_inner)
+                x = x + ops.nz_linear(gated, lw.out_nz)
+
+            h2 = ops.gemma_rms_norm(x, lw.norm2)
+            gu = ops.nz_linear(h2, lw.gateup_nz)
+            g_act, u_act = gu.chunk(2, dim=-1)
+            down = ops.nz_linear(F.silu(g_act) * u_act, lw.down_nz)
+            x = x + down
+        return x
+
+    def _populate_mtp_prefill_tail(
+        self,
+        e_tail: torch.Tensor,
+        x_tail: torch.Tensor,
+        rc_tail: torch.Tensor,
+        rs_tail: torch.Tensor,
+        max_tokens: int,
+    ) -> int:
+        if not self.use_mtp or self.w.mtp is None:
+            return 0
+        L = int(x_tail.shape[1])
+        M = min(max(L - 1, 0), max(0, int(max_tokens)))
+        avail = self.mtp_max_len - self._mtp_seq_cpu
+        M = min(M, max(0, avail))
+        if M <= 0:
+            return 0
+        mtp = self.w.mtp
+        start = L - 1 - M
+        e_in = e_tail[:, start + 1 : L]
+        h_in = ops.gemma_rms_norm(x_tail[:, start : L - 1], self.w.norm)
+        c_in = rc_tail[start : L - 1]
+        s_in = rs_tail[start : L - 1]
+
+        cat = torch.cat([ops.gemma_rms_norm(e_in, mtp.pre_fc_norm_e), ops.gemma_rms_norm(h_in, mtp.pre_fc_norm_h)], dim=-1)
+        h_fc = ops.nz_linear(cat, mtp.fc_nz)
+        h_n1 = ops.gemma_rms_norm(h_fc, mtp.norm1)
+        qkv = ops.nz_linear(h_n1, mtp.qkv_nz)
+        _, k, v, _ = ops.qk_norm_rope(
+            qkv, mtp.qn, mtp.kn, c_in, s_in,
+            q_heads=LOCAL_Q_HEADS, kv_heads=LOCAL_KV_HEADS, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
+        )
+        cur = self._mtp_seq_cpu
+        self.mtp_kc[:, :, cur : cur + M, :].copy_(k.transpose(1, 2))
+        self.mtp_vc[:, :, cur : cur + M, :].copy_(v.transpose(1, 2))
+        self._set_mtp_seq(cur + M)
+        return M
+
+    @torch.inference_mode()
+    def prefill(
+        self,
+        req: Req,
+        input_ids: torch.Tensor,
+        pixel_values: torch.Tensor | None = None,
+        grid_thw: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor | None, None]:
+        self._decode_start_checkpoint = None
+        T = int(input_ids.shape[1])
+        assert req.pos + T <= self.max_len, f"KV buffer full: {req.pos} + {T} > {self.max_len}"
+
+        x = F.embedding(input_ids, self.w.embed)
+        vis_override = self._next_prefill_vision_embeds
+        skip_lm_head = bool(self._next_prefill_skip_lm_head)
+        mtp_cap = self._next_prefill_mtp_cap
+        self._next_prefill_vision_embeds = None
+        self._next_prefill_skip_lm_head = False
+        self._next_prefill_mtp_cap = None
+
+        use_mrope = False
+        pos_ids = None
+        if vis_override is not None:
+            _insert_vision(x, input_ids, vis_override, st.IMAGE_PAD_ID)
+            pos_ids = compute_prefill_position_ids(input_ids, grid_thw, req.rope_pos)
+            use_mrope = True
+        elif pixel_values is not None and self.w.vit is not None:
+            vis = vit_forward(pixel_values, grid_thw, self.w.vit)
+            cpu_grid = getattr(grid_thw, "_cpu_grid", None)
+            if cpu_grid is None:
+                cpu_grid = grid_thw.tolist()
+            t_l, h_l, w_l = cpu_grid[-1]
+            n_vis_last = (int(t_l) * int(h_l) * int(w_l)) // (self.w.vit.merge ** 2)
+            self._last_turn_vision = (
+                (vis[-n_vis_last:].clone(), (int(t_l), int(h_l), int(w_l)))
+                if vis.shape[0] >= n_vis_last > 0
+                else None
+            )
+            _insert_vision(x, input_ids, vis, st.IMAGE_PAD_ID)
+            pos_ids = compute_prefill_position_ids(input_ids, grid_thw, req.rope_pos)
+            use_mrope = True
+        else:
+            self._last_turn_vision = None
+
+        mtp_limit = (
+            0
+            if (not MTP_LOCAL_PREFILL or not self.use_mtp)
+            else (MTP_LOCAL_MAX_CHUNK if mtp_cap is None else max(0, int(mtp_cap)))
+        )
+
+        x_last = e_tail = rc_last = rs_last = None
+        m_keep = 1
+        start_rope = req.rope_pos
+        for c0 in range(0, T, PREFILL_CHUNK):
+            c1 = min(c0 + PREFILL_CHUNK, T)
+            cl = c1 - c0
+            x_c = x[:, c0:c1].contiguous()
+            if use_mrope:
+                rope_cos, rope_sin = build_rope_mrope(pos_ids[:, c0:c1])
+            else:
+                rope_cos, rope_sin = build_rope(cl, offset=start_rope + c0, device=self.device)
+            if c1 == T and mtp_limit > 0 and cl > 1:
+                m_keep = min(cl, mtp_limit + 1)
+                e_tail = x_c[:, -m_keep:].clone()
+            else:
+                m_keep = 1
+            x_last = self._prefill_chunk(x_c, rope_cos, rope_sin, req.pos)
+            rc_last, rs_last = rope_cos, rope_sin
+            req.pos += cl
+            self._set_kv_seq(req.pos)
+
+        if use_mrope:
+            next_rope = getattr(pos_ids, "_next_rope", None)
+            req.rope_pos = int(next_rope) if next_rope is not None else (int(pos_ids.max().item()) + 1)
+        else:
+            req.rope_pos += T
+
+        if e_tail is not None and x_last is not None:
+            self._populate_mtp_prefill_tail(e_tail, x_last[:, -m_keep:, :], rc_last[-m_keep:], rs_last[-m_keep:], mtp_limit)
+
+        hidden_last = ops.gemma_rms_norm(x_last[:, -1:, :], self.w.norm)
+        self._prefill_hidden.copy_(hidden_last)
+        self._mtp_prefill_pos = req.pos
+        self._mtp_prefill_rope_pos = req.rope_pos
+        self._mtp_prefill_pending = True
+
+        if skip_lm_head:
+            return None, None
+        logits = ops.nz_linear(hidden_last, self.w.lm_nz)
+        return logits, None
+
+    def _decode_trunk(
+        self,
+        tok_ids: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        kv_seq: int,
+    ) -> torch.Tensor:
+        B, T = tok_ids.shape
+        x = F.embedding(tok_ids, self.w.embed)
+        qk_inner = LOCAL_DN_KEY_HEADS * DN_DIM
+        v_inner = LOCAL_DN_VAL_HEADS * DN_DIM
+        gdn_scale = DN_DIM ** -0.5
+
+        for i, lw in enumerate(self.w.layers):
+            h = ops.gemma_rms_norm(x, lw.norm1)
+            if i in ATTN_LAYERS:
+                qkv = ops.nz_linear(h, lw.qkv_nz)
+                q, k, v, gate = ops.qk_norm_rope(
+                    qkv, lw.qn, lw.kn, cos, sin,
+                    q_heads=LOCAL_Q_HEADS, kv_heads=LOCAL_KV_HEADS, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
+                )
+                attn_out = ops.gqa_decode_attn(q, k, v, self.kc[i], self.vc[i], kv_seq)
+                gated = attn_out.reshape(B, T, -1) * torch.sigmoid(gate)
+                x = x + ops.nz_linear(gated, lw.o_nz)
+            else:
+                in_out = ops.nz_linear(h, lw.in_nz)
+                iqkv, iz, ib = lw.in_split
+                qkv, z, b, a = in_out.split([iqkv, iz, ib, ib], dim=-1)
+                conv, rec, rec0, rec1, rec2, conv_buf = self.dn[i]
+                if T == 4:
+                    qkv_conv = ops.causal_conv1d_step_t4(qkv, conv, conv_buf, lw.conv_w_taps)
+                    q_raw, k_raw, v_raw = qkv_conv.split([qk_inner, qk_inner, v_inner], dim=-1)
+                    q_g = q_raw.view(B, 4, LOCAL_DN_KEY_HEADS, DN_DIM)
+                    k_g = k_raw.view(B, 4, LOCAL_DN_KEY_HEADS, DN_DIM)
+                    v_g = v_raw.view(B, 4, LOCAL_DN_VAL_HEADS, DN_DIM)
+                    gdn_out = ops.gdn_step_t4(
+                        lw.A_log, a, b, lw.dt, q_g, k_g, v_g, rec, rec0, rec1, rec2, scale=gdn_scale
+                    )
+                else:
+                    qkv_conv = ops.causal_conv1d_step_t1(qkv, conv, lw.conv_w_taps)
+                    q_raw, k_raw, v_raw = qkv_conv.split([qk_inner, qk_inner, v_inner], dim=-1)
+                    q_g = q_raw.view(B, T, LOCAL_DN_KEY_HEADS, DN_DIM)
+                    k_g = k_raw.view(B, T, LOCAL_DN_KEY_HEADS, DN_DIM)
+                    v_g = v_raw.view(B, T, LOCAL_DN_VAL_HEADS, DN_DIM)
+                    gdn_out = ops.gdn_prefill_sequential(
+                        lw.A_log, a, b, lw.dt, q_g, k_g, v_g, rec, scale=gdn_scale
+                    )
+                z4d = z.view(B, T, LOCAL_DN_VAL_HEADS, DN_DIM)
+                gated = ops.plain_rms_norm_gated(gdn_out, z4d, lw.normw).reshape(B, T, v_inner)
+                x = x + ops.nz_linear(gated, lw.out_nz)
+
+            h2 = ops.gemma_rms_norm(x, lw.norm2)
+            gu = ops.nz_linear(h2, lw.gateup_nz)
+            g_act, u_act = gu.chunk(2, dim=-1)
+            down = ops.nz_linear(F.silu(g_act) * u_act, lw.down_nz)
+            x = x + down
+
+        return ops.gemma_rms_norm(x, self.w.norm)
+
+    def _mtp_hop(
+        self,
+        hidden: torch.Tensor,
+        cur_tok_id: int,
+        rope_pos: int,
+        in_thought_phase: bool,
+        grammar_state_in: int,
+    ) -> tuple[torch.Tensor, int, torch.Tensor, bool, int]:
+        mtp = self.w.mtp
+        tok_t = torch.tensor([[cur_tok_id]], dtype=torch.long, device=self.device)
+        embed = F.embedding(tok_t, self.w.embed)
+        cat = torch.cat(
+            [ops.gemma_rms_norm(embed, mtp.pre_fc_norm_e), ops.gemma_rms_norm(hidden, mtp.pre_fc_norm_h)],
+            dim=-1,
+        )
+        h = ops.nz_linear(cat, mtp.fc_nz)
+        h_n1 = ops.gemma_rms_norm(h, mtp.norm1)
+
+        cos, sin = self._rope_at(rope_pos, 1)
+        qkv = ops.nz_linear(h_n1, mtp.qkv_nz)
+        q, k, v, gate = ops.qk_norm_rope(
+            qkv, mtp.qn, mtp.kn, cos, sin,
+            q_heads=LOCAL_Q_HEADS, kv_heads=LOCAL_KV_HEADS, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
+        )
+        seq = min(self._mtp_seq_cpu, self.mtp_max_len - 1)
+        attn_out = ops.gqa_decode_attn(q, k, v, self.mtp_kc, self.mtp_vc, seq)
+        self._set_mtp_seq(seq + 1)
+
+        gated = attn_out.reshape(1, 1, -1) * torch.sigmoid(gate)
+        h = h + ops.nz_linear(gated, mtp.o_nz)
+
+        h_n2 = ops.gemma_rms_norm(h, mtp.norm2)
+        gu = ops.nz_linear(h_n2, mtp.gateup_nz)
+        g_act, u_act = gu.chunk(2, dim=-1)
+        h = h + ops.nz_linear(F.silu(g_act) * u_act, mtp.down_nz)
+        act = ops.gemma_rms_norm(h, mtp.norm)
+
+        out_thought = self._advance_phase(in_thought_phase, cur_tok_id)
+        g = self.action_grammar
+        g_out = g.next_state(grammar_state_in, cur_tok_id) if g is not None else -1
+
+        if g is not None and g.sparse_head and g_out != g.thought:
+            compact_logits = g.project_compact(act)[0, 0]
+            if self.mtp_action_grammar:
+                compact_logits = g.mask_compact_row(compact_logits, g_out)
+            q_probs = apply_top_p_probs(compact_logits, MTP_ACTION_TEMPERATURE, 1.0)
+            c_idx = sample_from_probs(q_probs)
+            draft_id = int(g.compact_ids_cpu[c_idx])
+            return act, draft_id, q_probs, True, g_out
+
+        temp = MTP_REASONING_TEMPERATURE if out_thought else MTP_ACTION_TEMPERATURE
+        if out_thought and self.w.reason_draft_lm_nz is not None:
+            short = ops.nz_linear(act, self.w.reason_draft_lm_nz)[0, 0, : self.w.reason_draft_k].float()
+            q_short = apply_top_p_probs(short, temp, 1.0)
+            s_idx = sample_from_probs(q_short)
+            draft_id = int(self.w.reason_draft_ids_cpu[s_idx])
+            q_full = torch.zeros(VOCAB, dtype=torch.float32, device=self.device)
+            q_full.index_copy_(0, self.w.reason_draft_ids, q_short)
+            return act, draft_id, q_full, False, g_out
+
+        if (not out_thought) and self.w.draft_lm_nz is not None:
+            short = ops.nz_linear(act, self.w.draft_lm_nz)[0, 0, : self.w.draft_k].float()
+            q_short = apply_top_p_probs(short, temp, 1.0)
+            q_full = torch.zeros(VOCAB, dtype=torch.float32, device=self.device)
+            q_full.index_copy_(0, self.w.draft_ids, q_short)
+            if g is not None and self.mtp_action_grammar:
+                masked = torch.where(g.mask_full_row(torch.zeros_like(q_full), g_out) > -1e29, q_full, 0.0)
+                msum = masked.sum()
+                if msum > 0:
+                    q_full = masked / msum
+                else:
+                    q_full.zero_()
+                    q_full[g.fallback] = 1.0
+            draft_id = sample_from_probs(q_full)
+            return act, draft_id, q_full, False, g_out
+
+        full_logits = ops.nz_linear(act, self.w.lm_nz)[0, 0].float()
+        if g is not None and self.mtp_action_grammar and g_out != g.thought:
+            full_logits = g.mask_full_row(full_logits, g_out)
+        q_full = apply_top_p_probs(full_logits, temp, 1.0)
+        draft_id = sample_from_probs(q_full)
+        return act, draft_id, q_full, False, g_out
+
+    def _decode_step_t1(self, req: Req, confirm_id: int) -> list[int]:
+        cos, sin = self._rope_at(req.rope_pos, 1)
+        tok_t = torch.tensor([[confirm_id]], dtype=torch.long, device=self.device)
+        hidden = self._decode_trunk(tok_t, cos, sin, req.pos)
+
+        req.pos += 1
+        req.rope_pos += 1
+        self._set_kv_seq(req.pos)
+        self._step_kv_rows = 1
+
+        phase_after = self._advance_phase(self._phase_before_confirm, confirm_id)
+        self._phase_before_confirm = phase_after
+        self._phase_cpu = phase_after
+        self.temperature_phase.fill_(phase_after)
+
+        temp = self.reasoning_temperature if phase_after else self.action_temperature
+        top_p = self.reasoning_top_p if phase_after else self.action_top_p
+
+        g = self.action_grammar
+        if g is not None:
+            s_next = g.next_state(g.state_int, confirm_id)
+            if s_next < 0:
+                raise RuntimeError("Invalid action grammar state in T=1 decode")
+            g.set_state_int(s_next)
+            if g.sparse_head and s_next != g.thought:
+                compact = g.mask_compact_row(g.project_compact(hidden)[0, 0], s_next)
+                probs = apply_top_p_probs(compact, temp, top_p)
+                tok_out = int(g.compact_ids_cpu[sample_from_probs(probs)])
+                self._phase_cpu = self._advance_phase(phase_after, tok_out)
+                return [tok_out]
+            full_logits = g.mask_full_row(ops.nz_linear(hidden, self.w.lm_nz)[0, 0].float(), s_next)
+        else:
+            full_logits = ops.nz_linear(hidden, self.w.lm_nz)[0, 0].float()
+            if self.action_only_enabled:
+                full_logits.index_fill_(0, self.action_only_forbidden_ids, -1e30)
+
+        probs = apply_top_p_probs(full_logits, temp, top_p)
+        tok_out = sample_from_probs(probs)
+        self._phase_cpu = self._advance_phase(phase_after, tok_out)
+        return [tok_out]
+
+    def _ensure_mtp_seed(self, req: Req, first_tok_int: int) -> None:
+        if not self._mtp_prefill_pending:
+            return
+        if req.pos != self._mtp_prefill_pos or req.rope_pos != self._mtp_prefill_rope_pos:
+            raise RuntimeError("Prompt positions changed before first MTP draft")
+        g_in = self.action_grammar.state_int if self.action_grammar is not None else -1
+        h_out, d0, q0, q0_compact, g_out = self._mtp_hop(
+            self._prefill_hidden,
+            first_tok_int,
+            rope_pos=req.rope_pos - 1,
+            in_thought_phase=self._phase_before_confirm,
+            grammar_state_in=g_in,
+        )
+        self._mtp_hidden_cur = h_out
+        self._mtp_grammar_state_cur = g_out
+        self._prev_mtp_logits = (q0, q0_compact)
+        self._next_draft_id = d0
+        self._mtp_prefill_pending = False
+
+    def _decode_step_spec4(self, req: Req, confirm_id: int) -> tuple[list[int], int, int]:
+        self._ensure_mtp_seed(req, confirm_id)
+        d0 = int(self._next_draft_id)
+        q0, q0_compact = self._prev_mtp_logits
+        h_mtp = self._mtp_hidden_cur
+        g_mtp = self._mtp_grammar_state_cur
+
+        p0 = self._advance_phase(self._phase_before_confirm, confirm_id)
+        h_mtp1, d1, q1, q1_compact, g_mtp1 = self._mtp_hop(
+            h_mtp, d0, rope_pos=req.rope_pos, in_thought_phase=p0, grammar_state_in=g_mtp
+        )
+        p1 = self._advance_phase(p0, d0)
+        _, d2, q2, q2_compact, _ = self._mtp_hop(
+            h_mtp1, d1, rope_pos=req.rope_pos + 1, in_thought_phase=p1, grammar_state_in=g_mtp1
+        )
+        p2 = self._advance_phase(p1, d1)
+        p3 = self._advance_phase(p2, d2)
+
+        chain_entries = 2
+        self._last_step_chain_entries = chain_entries
+        self._last_step_drafts = 3
+
+        verify_ids = [confirm_id, d0, d1, d2]
+        tok_t = torch.tensor([verify_ids], dtype=torch.long, device=self.device)
+        cos, sin = self._rope_at(req.rope_pos, 4)
+        hidden4 = self._decode_trunk(tok_t, cos, sin, req.pos)
+
+        g = self.action_grammar
+        states = g.scan_cpu(verify_ids) if g is not None else [-1, -1, -1, -1]
+        phases = [p0, p1, p2, p3]
+        drafts = [d0, d1, d2]
+        qs = [(q0, q0_compact), (q1, q1_compact), (q2, q2_compact)]
+
+        all_non_thought = (g is not None and g.sparse_head and all(s != g.thought for s in states))
+        if all_non_thought:
+            logits_4 = g.project_compact(hidden4)[0]
+        else:
+            logits_4 = ops.nz_linear(hidden4, self.w.lm_nz)[0].float()
+
+        accept_count = 0
+        correction_tok: int | None = None
+        for r in range(3):
+            temp = self.reasoning_temperature if phases[r] else self.action_temperature
+            top_p = self.reasoning_top_p if phases[r] else self.action_top_p
+            if all_non_thought:
+                row_logits = g.mask_compact_row(logits_4[r], states[r])
+                p_dist = apply_top_p_probs(row_logits, temp, top_p)
+                q_raw, q_is_c = qs[r]
+                q_dist = q_raw if q_is_c else q_raw.index_select(0, g.non_thought_ids)
+                d_local = int(g.vocab_to_compact_cpu[drafts[r]])
+                p_d = float(p_dist[d_local].item()) if d_local >= 0 else 0.0
+                q_d = float(q_dist[d_local].item()) if d_local >= 0 else 0.0
+                alpha = 0.0 if p_d <= 0.0 else (1.0 if q_d <= 0.0 else min(1.0, p_d / q_d))
+                u = float(torch.rand((), device="cpu").item())
+                if u < alpha:
+                    accept_count += 1
+                else:
+                    resid = (p_dist - q_dist).clamp_(min=0.0)
+                    rsum = float(resid.sum().item())
+                    pick = sample_from_probs(resid / rsum if rsum > 1e-12 else p_dist)
+                    correction_tok = int(g.compact_ids_cpu[pick])
+                    break
+            else:
+                if g is not None:
+                    row_logits = g.mask_full_row(logits_4[r], states[r])
+                else:
+                    row_logits = logits_4[r]
+                    if self.action_only_enabled:
+                        row_logits = row_logits.clone()
+                        row_logits.index_fill_(0, self.action_only_forbidden_ids, -1e30)
+                p_dist = apply_top_p_probs(row_logits, temp, top_p)
+                q_raw, q_is_c = qs[r]
+                if q_is_c and g is not None:
+                    q_dist = torch.zeros(VOCAB, dtype=torch.float32, device=self.device)
+                    q_dist.index_copy_(0, g.non_thought_ids, q_raw)
+                else:
+                    q_dist = q_raw
+                d_tok = drafts[r]
+                p_d = float(p_dist[d_tok].item())
+                q_d = float(q_dist[d_tok].item())
+                alpha = 0.0 if p_d <= 0.0 else (1.0 if q_d <= 0.0 else min(1.0, p_d / q_d))
+                u = float(torch.rand((), device="cpu").item())
+                if u < alpha:
+                    accept_count += 1
+                else:
+                    resid = (p_dist - q_dist).clamp_(min=0.0)
+                    rsum = float(resid.sum().item())
+                    correction_tok = sample_from_probs(resid / rsum if rsum > 1e-12 else p_dist)
+                    break
+
+        if accept_count == 3:
+            temp = self.reasoning_temperature if phases[3] else self.action_temperature
+            top_p = self.reasoning_top_p if phases[3] else self.action_top_p
+            if all_non_thought:
+                row_logits = g.mask_compact_row(logits_4[3], states[3])
+                p_bonus = apply_top_p_probs(row_logits, temp, top_p)
+                bonus_tok = int(g.compact_ids_cpu[sample_from_probs(p_bonus)])
+            else:
+                if g is not None:
+                    row_logits = g.mask_full_row(logits_4[3], states[3])
+                else:
+                    row_logits = logits_4[3]
+                    if self.action_only_enabled:
+                        row_logits = row_logits.clone()
+                        row_logits.index_fill_(0, self.action_only_forbidden_ids, -1e30)
+                p_bonus = apply_top_p_probs(row_logits, temp, top_p)
+                bonus_tok = sample_from_probs(p_bonus)
+            emitted = [d0, d1, d2, bonus_tok]
+            next_slot = 3
+        else:
+            emitted = drafts[:accept_count] + [int(correction_tok)]
+            next_slot = accept_count
+            self._restore_slot(accept_count)
+
+        k_rows = accept_count + 1
+        self._step_kv_rows = k_rows
+        req.pos += k_rows
+        req.rope_pos += k_rows
+        self._set_kv_seq(req.pos)
+
+        if g is not None:
+            committed_state = states[accept_count]
+            if committed_state < 0:
+                g.invalid_commit.fill_(True)
+                raise RuntimeError("Invalid action grammar state in verified prefix")
+            g.set_state_int(committed_state)
+        self._phase_before_confirm = phases[accept_count]
+        self.temperature_phase.fill_(self._phase_before_confirm)
+        self._phase_cpu = self._advance_phase(self._phase_before_confirm, emitted[-1])
+        self._last_step_accept_count = accept_count
+
+        if MTP_ROLLBACK and accept_count < chain_entries:
+            self._set_mtp_seq(max(0, self._mtp_seq_cpu - (chain_entries - accept_count)))
+
+        next_confirm = emitted[-1]
+        if next_confirm not in st.STOP_IDS:
+            g_in = g.state_int if g is not None else -1
+            h_next, d0_next, q0_next, q0_c_next, g_next = self._mtp_hop(
+                hidden4[:, next_slot : next_slot + 1, :],
+                next_confirm,
+                rope_pos=req.rope_pos - 1,
+                in_thought_phase=self._phase_before_confirm,
+                grammar_state_in=g_in,
+            )
+            self._mtp_hidden_cur = h_next
+            self._mtp_grammar_state_cur = g_next
+            self._prev_mtp_logits = (q0_next, q0_c_next)
+            self._next_draft_id = d0_next
+        else:
+            self._last_step_accept_count = None
+            self._mtp_hidden_cur = None
+            self._prev_mtp_logits = None
+            self._next_draft_id = None
+
+        return emitted, accept_count, 3
+
+    @torch.inference_mode()
+    def run(self, req: Req, tok_id: torch.Tensor, init_draft, max_new_tokens: int = 20):
+        first_tok_int = int(tok_id.reshape(()).item())
+        generated = [first_tok_int]
+        self._phase_before_confirm = False
+        self._phase_cpu = self._advance_phase(False, first_tok_int)
+        self.temperature_phase.zero_()
+        if self.action_grammar is not None:
+            self.action_grammar.reset()
+
+        self.tail_unbacked = True
+        confirm = first_tok_int
+        drafted = accepted = step_count = 0
+        slot_accepts = [0, 0, 0]
+
+        def _done(tid: int) -> bool:
+            return tid in st.STOP_IDS
+
+        def _store():
+            n_steps = max(step_count, 1)
+            self._slot_accept_rates = [s / n_steps for s in slot_accepts]
+            self._last_decode_steps = step_count
+            self._last_emitted_tokens = max(len(generated) - 1, 0)
+
+        while len(generated) < max_new_tokens and not _done(generated[-1]):
+            if self.use_mtp:
+                emitted, n_acc, n_dr = self._decode_step_spec4(req, confirm)
+                drafted += n_dr
+                accepted += n_acc
+                for s in range(min(n_acc, 3)):
+                    slot_accepts[s] += 1
+            else:
+                emitted = self._decode_step_t1(req, confirm)
+            step_count += 1
+
+            for idx, tid in enumerate(emitted):
+                generated.append(tid)
+                if _done(tid) or len(generated) >= max_new_tokens:
+                    if idx < len(emitted) - 1:
+                        self.truncate_step(req, idx + 2)
+                        self.tail_unbacked = False
+                    self.last_finish_reason = "stop" if _done(tid) else "length"
+                    _store()
+                    return generated[:max_new_tokens], (accepted / drafted if drafted else 0.0), drafted
+            confirm = emitted[-1]
+
+        self.last_finish_reason = "stop" if _done(generated[-1]) else "length"
+        _store()
+        return generated[:max_new_tokens], (accepted / drafted if drafted else 0.0), drafted
+
+    @torch.inference_mode()
+    def run_streaming(self, req: Req, tok_id: torch.Tensor, init_draft, max_new_tokens: int = 20):
+        first_tok_int = int(tok_id.reshape(()).item())
+        last_id = first_tok_int
+        n_generated = 1
+        self._phase_before_confirm = False
+        self._phase_cpu = self._advance_phase(False, first_tok_int)
+        self.temperature_phase.zero_()
+        if self.action_grammar is not None:
+            self.action_grammar.reset()
+
+        self.tail_unbacked = True
+        confirm = first_tok_int
+        drafted = accepted = step_count = 0
+        slot_accepts = [0, 0, 0]
+
+        def _done(tid: int) -> bool:
+            return tid in st.STOP_IDS
+
+        def _store():
+            n_steps = max(step_count, 1)
+            self._stream_accept_rate = accepted / drafted if drafted else 0.0
+            self._stream_slot_accepts = [s / n_steps for s in slot_accepts]
+            self._stream_n_steps = drafted
+            self._stream_n_generated = n_generated
+            self._last_decode_steps = step_count
+            self._last_emitted_tokens = max(n_generated - 1, 0)
+
+        while n_generated < max_new_tokens and not _done(last_id):
+            if self.use_mtp:
+                emitted, n_acc, n_dr = self._decode_step_spec4(req, confirm)
+                drafted += n_dr
+                accepted += n_acc
+                for s in range(min(n_acc, 3)):
+                    slot_accepts[s] += 1
+            else:
+                emitted = self._decode_step_t1(req, confirm)
+            step_count += 1
+
+            for idx, tid in enumerate(emitted):
+                last_id = tid
+                yield tid
+                n_generated += 1
+                if _done(tid) or n_generated >= max_new_tokens:
+                    if idx < len(emitted) - 1:
+                        self.truncate_step(req, idx + 2)
+                        self.tail_unbacked = False
+                    self.last_finish_reason = "stop" if _done(tid) else "length"
+                    _store()
+                    return
+            confirm = emitted[-1]
+
+        self.last_finish_reason = "stop" if _done(last_id) else "length"
+        _store()
+
+    @torch.inference_mode()
+    def warmup(self) -> None:
+        print("[AscendExecutor] Running warmup (CANN op compilation) ...", flush=True)
+        try:
+            if self.w.vit is not None:
+                pv = torch.zeros((44 * 80, self.w.vit.patch_in_dim), dtype=DTYPE, device=self.device)
+                thw = torch.tensor([[1, 44, 80]], dtype=torch.long)
+                thw._cpu_grid = [[1, 44, 80]]
+                vit_forward(pv, thw, self.w.vit)
+
+            req = Req()
+            ids0 = torch.randint(100, 1000, (1, 64), dtype=torch.long, device=self.device)
+            ids0._cpu_token_ids = ids0[0].tolist()
+            self.prefill(req, ids0)
+            ids1 = torch.randint(100, 1000, (1, 32), dtype=torch.long, device=self.device)
+            ids1._cpu_token_ids = ids1[0].tolist()
+            self.prefill(req, ids1)
+
+            first = torch.tensor([[st.ACTION_START_ID]], dtype=torch.long, device=self.device)
+            self.run(req, first, None, max_new_tokens=6)
+        finally:
+            self.reset()
+            torch.npu.synchronize()
+        print("[AscendExecutor] Warmup complete!", flush=True)
+
+
+GraphExecutor = AscendExecutor

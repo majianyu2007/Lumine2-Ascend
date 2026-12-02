@@ -1,0 +1,5 @@
+**Operating mode**
+Instant
+
+**Current objective**
+<instruction>

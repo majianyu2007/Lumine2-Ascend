@@ -1,0 +1,8 @@
+Lumine2-Ascend
+Copyright 2026 Lumine2-Ascend Contributors
+
+This project is a derivative port of Lumine 2 (https://github.com/LumineResearch/Lumine2)
+to Huawei Ascend 910 (d801 / dav-c100) NPUs under the Apache License, Version 2.0.
+
+Upstream Lumine 2 and its SASH serving engine are Copyright LumineResearch
+and licensed under the Apache License, Version 2.0 (see LICENSE and server/LICENSE).

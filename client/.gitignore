@@ -1,0 +1,30 @@
+# Local configuration and environments
+.env
+.env.*
+!.env.example
+.venv/
+.install-cache/
+.python/
+.vscode/
+.idea/
+.codex*
+.claude/
+CLAUDE.md
+
+# Python and packaging
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# Local run artifacts
+execution_data/
+*.jsonl
+*.log
+*.tmp
+*.mp4
+.output-archive/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sash"
+version = "0.1.0"
+description = "SASH: real-time serving engine for Qwen3.5 action/reasoning models on Blackwell (SM120) and Hopper (SM90)"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.13"
+# Validated on SM120 (RTX 5090) with CUDA 13.0. Install a CUDA build of torch and
+# torchvision first; flash-attn and causal-conv1d compile against it, so install
+# this package with `pip install --no-build-isolation -e .` (see docs/INSTALL.md).
+# Hopper's FA3 (flash_attn_3) is not on PyPI and is installed separately.
+dependencies = [
+    "torch==2.12.0",
+    "torchvision==0.27.0",
+    "triton==3.7.0",
+    "transformers==5.14.1",
+    "tokenizers==0.22.2",
+    "flash-linear-attention==0.5.0",
+    "fla-core==0.5.0",
+    "causal-conv1d==1.6.2.post1",
+    "flash-attn==2.8.3",
+    "nvidia-cutlass-dsl==4.8.1",
+    "apache-tvm-ffi==0.1.15.post2",
+    "cuda-bindings==13.3.1",
+    "packaging==26.2",
+    "safetensors==0.8.0",
+    "Pillow==12.2.0",
+    "numpy==2.4.6",
+    "fastapi==0.136.3",
+    "uvicorn==0.49.0",
+    "huggingface-hub==1.24.0",
+    "einops==0.8.2",
+    "orjson==3.11.9",
+]
+
+[tool.setuptools.packages.find]
+include = ["sash*"]
+
+[tool.setuptools.package-data]
+# The trained system prompt and draft vocabularies, and the CUDA/C++ sources
+# that torch.utils.cpp_extension compiles at runtime.
+sash = ["assets/*"]
+"sash.kernels" = ["*.cu", "*.cpp"]

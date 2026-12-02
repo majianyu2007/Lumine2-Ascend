@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Launch Lumine 2 SASH server on Huawei Ascend 910 (d801 / dav-c100).
+# Defaults to Instant mode (--no-reasoning) on 0.0.0.0:8000 for lowest latency
+# with Genshin Impact; pass --reasoning to switch to Adaptive Thinking mode.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+VENV_PY="${VENV_PY:-$REPO_ROOT/.venv/bin/python}"
+
+# Source CANN 8.0.0 environment (sets PYTHONPATH for tbe, LD_LIBRARY_PATH, etc.)
+if [ -n "${ASCEND_ENV_SCRIPT:-}" ] && [ -f "$ASCEND_ENV_SCRIPT" ]; then
+    # shellcheck disable=SC1090
+    source "$ASCEND_ENV_SCRIPT"
+elif [ -f /usr/local/Ascend/ascend-toolkit/set_env.sh ]; then
+    # shellcheck disable=SC1091
+    source /usr/local/Ascend/ascend-toolkit/set_env.sh
+fi
+
+export SASH_BACKEND=npu
+export MODEL_PATH="${MODEL_PATH:-$REPO_ROOT/models/Lumine2}"
+if [ ! -d "$MODEL_PATH" ]; then
+    echo "[ERROR] MODEL_PATH directory not found: $MODEL_PATH" >&2
+    echo "        Set MODEL_PATH=/path/to/Lumine2 before running ./start_npu.sh" >&2
+    exit 1
+fi
+export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0}"
+export ASCEND_DEVICE="${ASCEND_DEVICE:-npu:0}"
+export ASCEND_USE_NZ="${ASCEND_USE_NZ:-1}"
+export ASCEND_USE_MTP="${ASCEND_USE_MTP:-1}"
+export ASCEND_GDN_CHUNK="${ASCEND_GDN_CHUNK:-64}"
+export MAX_LEN="${MAX_LEN:-65536}"
+export MTP_KV_LEN="${MTP_KV_LEN:-8192}"
+export MTP_LOCAL_MAX_CHUNK="${MTP_LOCAL_MAX_CHUNK:-256}"
+export ACTION_GRAMMAR="${ACTION_GRAMMAR:-1}"
+export GRAMMAR_SPARSE_HEAD="${GRAMMAR_SPARSE_HEAD:-1}"
+export MTP_ACTION_GRAMMAR="${MTP_ACTION_GRAMMAR:-1}"
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
+
+# Default to --no-reasoning (Instant) unless caller explicitly passes --reasoning or --no-reasoning
+HAS_MODE=0
+HAS_HOST=0
+HAS_PORT=0
+HAS_IDLE=0
+HAS_LOG=0
+for arg in "$@"; do
+    case "$arg" in
+        --reasoning|--no-reasoning) HAS_MODE=1 ;;
+        --host|--host=*) HAS_HOST=1 ;;
+        --port|--port=*) HAS_PORT=1 ;;
+        --idle-reset-secs|--idle-reset-secs=*) HAS_IDLE=1 ;;
+        --log-file|--log-file=*) HAS_LOG=1 ;;
+    esac
+done
+
+EXTRA_ARGS=()
+[ "$HAS_MODE" -eq 0 ] && EXTRA_ARGS+=(--no-reasoning)
+[ "$HAS_HOST" -eq 0 ] && EXTRA_ARGS+=(--host 0.0.0.0)
+[ "$HAS_PORT" -eq 0 ] && EXTRA_ARGS+=(--port 8000)
+[ "$HAS_IDLE" -eq 0 ] && EXTRA_ARGS+=(--idle-reset-secs 3600)
+[ "$HAS_LOG"  -eq 0 ] && EXTRA_ARGS+=(--log-file "$SCRIPT_DIR/server_npu.jsonl")
+
+cd "$SCRIPT_DIR"
+exec "$VENV_PY" -m sash.server "${EXTRA_ARGS[@]}" "$@"
