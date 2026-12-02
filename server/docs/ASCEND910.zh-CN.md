@@ -87,17 +87,17 @@ MODEL_PATH=/path/to/Lumine2 ../.venv/bin/python test_npu_e2e.py
 
 ### 4.4 启动推理服务
 
-推荐在 `tmux` 中启动，默认启用 **Instant 模式（`--no-reasoning`）** 监听 `0.0.0.0:8000` 以获得最低单步延迟：
+推荐在 `tmux` 中启动，`start_npu.sh` 默认启用 **Adaptive Thinking 动态思考模式（`--reasoning`，搭配 `--action-window-frames 48 --reasoning-history-rounds 12 --force-thinking-steps 48`）** 监听 `0.0.0.0:8000`——既与上游官方实玩推荐保持一致，又保证在单卡 32 GB HBM（`MAX_LEN=65536`）内平滑滑动不溢出：
 
 ```bash
 tmux new -s lumine2
 cd /path/to/Lumine2-Ascend/server
 
-# 默认：Instant 低延迟模式（推荐先用此模式联调《原神》）
+# 默认：Adaptive Thinking 模式（实玩推荐，每步常规动作 ~0.9s，偶发思考步 ~2.5~4s）
 MODEL_PATH=/path/to/Lumine2 ./start_npu.sh
 
-# 若需启用 Adaptive Thinking 动态思考模式（长程规划能力更强，思考步约 2.5~4s）：
-# MODEL_PATH=/path/to/Lumine2 ./start_npu.sh --reasoning
+# 如需仅测纯动作吞吐（Instant 测试模式）：
+# MODEL_PATH=/path/to/Lumine2 ./start_npu.sh --no-reasoning
 ```
 
 看到 `Uvicorn running on http://0.0.0.0:8000` 且 `curl http://127.0.0.1:8000/health` 返回 `"status": "ok"` 即就绪。
@@ -177,7 +177,7 @@ $env:MODEL_API_URL="http://127.0.0.1:8000/v1/chat/completions"
 server/
 ├── install_npu.sh            # 昇腾 910 一键环境安装脚本（uv + 清华源 + numpy<2）
 ├── requirements-npu.txt      # 昇腾 910 锁定依赖清单
-├── start_npu.sh              # 昇腾 910 服务启动脚本（默认 Instant，支持 --reasoning）
+├── start_npu.sh              # 昇腾 910 服务启动脚本（默认 --reasoning + 48 帧窗口，支持 --no-reasoning）
 ├── test_npu_e2e.py           # 19.3 GB 全模型端到端验收脚本（Instant/T=1/Thinking/SSE）
 ├── docs/
 │   └── ASCEND910.zh-CN.md    # 本文档

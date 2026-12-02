@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Launch Lumine 2 SASH server on Huawei Ascend 910 (d801 / dav-c100).
-# Defaults to Instant mode (--no-reasoning) on 0.0.0.0:8000 for lowest latency
-# with Genshin Impact; pass --reasoning to switch to Adaptive Thinking mode.
+# Defaults to Adaptive Thinking mode (--reasoning) on 0.0.0.0:8000 with a 32 GB HBM-safe
+# 48-frame action window (no 65K KV overflow); pass --no-reasoning for Instant test mode.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -37,24 +37,39 @@ export GRAMMAR_SPARSE_HEAD="${GRAMMAR_SPARSE_HEAD:-1}"
 export MTP_ACTION_GRAMMAR="${MTP_ACTION_GRAMMAR:-1}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
 
-# Default to --no-reasoning (Instant) unless caller explicitly passes --reasoning or --no-reasoning
+# Default to --reasoning (Adaptive Thinking, recommended by upstream for real gameplay)
+# and a 48-frame action window (+ 12 reasoning rounds) so 32 GB HBM (MAX_LEN=65536)
+# slides smoothly without hitting 65K KV overflow.
 HAS_MODE=0
+USE_REASONING=1
 HAS_HOST=0
 HAS_PORT=0
 HAS_IDLE=0
 HAS_LOG=0
+HAS_WIN=0
+HAS_ROUNDS=0
+HAS_FORCE=0
 for arg in "$@"; do
     case "$arg" in
-        --reasoning|--no-reasoning) HAS_MODE=1 ;;
+        --reasoning) HAS_MODE=1; USE_REASONING=1 ;;
+        --no-reasoning) HAS_MODE=1; USE_REASONING=0 ;;
         --host|--host=*) HAS_HOST=1 ;;
         --port|--port=*) HAS_PORT=1 ;;
         --idle-reset-secs|--idle-reset-secs=*) HAS_IDLE=1 ;;
         --log-file|--log-file=*) HAS_LOG=1 ;;
+        --action-window-frames|--action-window-frames=*) HAS_WIN=1 ;;
+        --reasoning-history-rounds|--reasoning-history-rounds=*) HAS_ROUNDS=1 ;;
+        --force-thinking-steps|--force-thinking-steps=*) HAS_FORCE=1 ;;
     esac
 done
 
 EXTRA_ARGS=()
-[ "$HAS_MODE" -eq 0 ] && EXTRA_ARGS+=(--no-reasoning)
+[ "$HAS_MODE" -eq 0 ] && EXTRA_ARGS+=(--reasoning)
+[ "$HAS_WIN"  -eq 0 ] && EXTRA_ARGS+=(--action-window-frames 48)
+if [ "$USE_REASONING" -eq 1 ]; then
+    [ "$HAS_ROUNDS" -eq 0 ] && EXTRA_ARGS+=(--reasoning-history-rounds 12)
+    [ "$HAS_FORCE"  -eq 0 ] && EXTRA_ARGS+=(--force-thinking-steps 48)
+fi
 [ "$HAS_HOST" -eq 0 ] && EXTRA_ARGS+=(--host 0.0.0.0)
 [ "$HAS_PORT" -eq 0 ] && EXTRA_ARGS+=(--port 8000)
 [ "$HAS_IDLE" -eq 0 ] && EXTRA_ARGS+=(--idle-reset-secs 3600)

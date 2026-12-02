@@ -14,8 +14,8 @@
 > **Lumine2-Ascend** 将 [LumineResearch/Lumine2](https://github.com/LumineResearch/Lumine2) 实时游戏智能体推理服务端（SASH 引擎 + Qwen3.5-9B）原生移植到 **单卡第一代昇腾 910**（CANN 8.0.0 + Python 3.10 + `torch==2.4.0` + `torch-npu==2.4.0.post2`，零 CUDA / Triton / `transformers 5.x` 依赖），可直接加载官方 `LumineResearch/Lumine2` 权重并与未修改的 Windows `client/` 远程联调（如本地 Windows 玩《原神》）。
 >
 > - **核心昇腾适配**：FP16 + `FRACTAL_NZ` 线性算子、零 `transformers` 原生 Qwen3.5 处理器、数值稳定的 3D 扁平递归块三角求逆（GDN Prefill 残差 `5e-5`）、FP32 ViT LayerNorm & GDN 递推状态、Channel-Last 因果 Conv1d、475 词稀疏动作头（`3.9 MB`）、`topk(512)` + 精确两级分层 248K 词表采样，完整支持 MTP T=4 投机解码与 SASH 双时间尺度记忆（`--no-reasoning` Instant 与 `--reasoning` Adaptive Thinking 双模式）。
-> - **单卡昇腾 910（32 GB HBM）实测（720p《原神》中文提示词，`MAX_LEN=65536`）**：全程峰值显存 **21.74 GiB / 32 GiB**；Instant MTP T=4 暖态单步 NPU 耗时 **843–973 ms**（HTTP 均耗 **940–980 ms**，13 tok 动作解码仅 **248–261 ms** @ 100% 接受率，较 T=1 解码提速 **2.4×**）；Adaptive Thinking 思考解码 **52.5 ms/tok** + SASH 异步压缩 **401.6 ms**；动作语法 0 重试。
-> - **昇腾 910 快速启动**：`cd server && bash install_npu.sh && MODEL_PATH=/path/to/Lumine2 ./start_npu.sh`（加 `--reasoning` 启用动态思考）。完整架构、实测数据、宿主机端口转发与 Windows《原神》联调步骤见 **[server/docs/ASCEND910.zh-CN.md](server/docs/ASCEND910.zh-CN.md)**。
+> - **单卡昇腾 910（32 GB HBM）实测（720p《原神》中文提示词，`MAX_LEN=65536`）**：全 32 层 + ViT 与 CPU FP32 参考余弦相似度 **`0.999987`**（logits 最大误差 `0.031`）；全程峰值显存 **21.74 GiB / 32 GiB**；常规动作步 NPU 耗时 **843–973 ms**（HTTP 均耗 **930–980 ms**，13 tok 动作解码仅 **248–261 ms** @ 100% 接受率，较 T=1 解码提速 **2.4×**）；Adaptive Thinking 思考解码 **52.5 ms/tok** + SASH 异步压缩 **401.6 ms**；动作语法 0 重试。
+> - **昇腾 910 快速启动**：`cd server && bash install_npu.sh && MODEL_PATH=/path/to/Lumine2 ./start_npu.sh`（默认启用实玩推荐的 `--reasoning` 动态思考 + 48 帧不溢出窗口，纯动作测试可加 `--no-reasoning`）。完整架构、实测数据、宿主机端口转发与 Windows《原神》联调步骤见 **[server/docs/ASCEND910.zh-CN.md](server/docs/ASCEND910.zh-CN.md)**。
 
 ---
 

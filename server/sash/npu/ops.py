@@ -427,7 +427,7 @@ def gqa_prefill_attn(
     v_cache: torch.Tensor,
     kv_start: int,
     *,
-    q_chunk: int = 512,
+    q_chunk: int = 128,
 ) -> torch.Tensor:
     """Write K/V into BNSD cache [1, KV_H, MAX_LEN, D] and run causal GQA prefill.
 
