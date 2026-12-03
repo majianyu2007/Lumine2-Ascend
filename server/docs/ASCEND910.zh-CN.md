@@ -124,7 +124,7 @@ MODEL_PATH=/path/to/Lumine2 ../.venv/bin/python test_npu_e2e.py
 
 ### 4.4 启动推理服务
 
-推荐在 `tmux` 中启动，`start_npu.sh` 默认启用 **Adaptive Thinking 动态思考模式（`--reasoning`，搭配 `--action-window-frames 52 --reasoning-history-rounds 12 --force-thinking-steps 52` 纯锯齿窗口）**、**全精度 Tier 5 FP16 NZ（`ASCEND_W8A8=0`，32 层 `min_cos=0.999978`，64K 峰值仅 `21.99 GiB / 32 GiB`）** 以及防乱码采样默认值（`REASONING_TEMPERATURE=0.7 / TOP_P=0.85`、`ACTION_TEMPERATURE=0.75 / TOP_P=0.92`）监听 `0.0.0.0:8000`：
+推荐在 `tmux` 中启动，`start_npu.sh` 默认启用 **Adaptive Thinking 动态思考模式（`--reasoning`，搭配 `--action-window-frames 48 --reasoning-history-rounds 12 --force-thinking-steps 48` 纯锯齿窗口）**、**全精度 Tier 5 FP16 NZ（`ASCEND_W8A8=0`，32 层 `min_cos=0.999978`，64K 峰值仅 `21.99 GiB / 32 GiB`）**，动作端保持上游原版采样（`ACTION_TEMPERATURE=1.0 / TOP_P=0.99`，避免静止帧模态坍塌），思考端适度收紧（`REASONING_TEMPERATURE=0.8 / TOP_P=0.90`）监听 `0.0.0.0:8000`：
 
 ```bash
 tmux new -s lumine2
@@ -147,8 +147,8 @@ MODEL_PATH=/path/to/Lumine2 ./start_npu.sh
 | `ASCEND_RT_VISIBLE_DEVICES` | `0` | 容器内可见 NPU 卡号 |
 | `ASCEND_USE_ASCENDC` | `1` | `1` 启用自研 Ascend C TaskQueue 安全融合算子扩展；`0` 回退纯 PyTorch |
 | `ASCEND_W8A8` | `0`（`start_npu.sh` 实玩默认） | `0` 使用全精度 Tier 5 FP16 NZ（最高精度、64K 峰值 22 GiB）；`1` 开启 W8A8 INT8 Cube 省 5 GiB 显存、Prefill 再快 ~30 ms |
-| `REASONING_TEMPERATURE` / `REASONING_TOP_P` | `0.7` / `0.85` | 抑制长会话思考尾部异常 token（可覆盖回上游 `1.0 / 0.95`） |
-| `ACTION_TEMPERATURE` / `ACTION_TOP_P` | `0.75` / `0.92` | 降低鼠标大角度过冲与菜单误触（可覆盖回上游 `1.0 / 0.99`） |
+| `REASONING_TEMPERATURE` / `REASONING_TOP_P` | `0.8` / `0.90` | 抑制长会话思考尾部异常 token（可覆盖回上游 `1.0 / 0.95`） |
+| `ACTION_TEMPERATURE` / `ACTION_TOP_P` | `1.0` / `0.99` | 保持上游原版动作采样（**切勿调低**，否则静止帧易触发 `0 0 0` / `Alt` 重复死循环） |
 | `ASCEND_W8A8_SKIP_DOWN` | `1` | `1` 将 `mlp.down_proj` 保留 FP16 避开离群值（推荐默认）；`0` 全量 W8A8 再省 1.5 GiB 显存 |
 | `ASCEND_W8A8_SMOOTH_DOWN` | `1` | 当 `ASCEND_W8A8_SKIP_DOWN=0` 时自动启用零校准 SmoothQuant-lite 对角缩放（`min_cos 0.708→0.978`） |
 | `ASCEND_GDN_CHUNK` | `128` | GDN Prefill 块大小（`128` 速度最优，`64` 为保守对照） |

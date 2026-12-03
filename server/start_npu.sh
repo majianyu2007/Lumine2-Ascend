@@ -37,12 +37,13 @@ export MTP_LOCAL_MAX_CHUNK="${MTP_LOCAL_MAX_CHUNK:-256}"
 export ACTION_GRAMMAR="${ACTION_GRAMMAR:-1}"
 export GRAMMAR_SPARSE_HEAD="${GRAMMAR_SPARSE_HEAD:-1}"
 export MTP_ACTION_GRAMMAR="${MTP_ACTION_GRAMMAR:-1}"
-# Gameplay-tuned sampling defaults: suppress tail-token hallucinations & wild camera overshoot
-# while keeping adaptive exploration (override via env vars to restore upstream 1.0/0.95/0.99).
-export REASONING_TEMPERATURE="${REASONING_TEMPERATURE:-0.7}"
-export REASONING_TOP_P="${REASONING_TOP_P:-0.85}"
-export ACTION_TEMPERATURE="${ACTION_TEMPERATURE:-0.75}"
-export ACTION_TOP_P="${ACTION_TOP_P:-0.92}"
+# Keep upstream exact action sampling (1.0 / 0.99) to prevent autoregressive static-action
+# mode collapse (holding Alt / 0 0 0); mildly tighten reasoning sampling (0.8 / 0.90) to
+# suppress rare tail-token hallucinations.
+export REASONING_TEMPERATURE="${REASONING_TEMPERATURE:-0.8}"
+export REASONING_TOP_P="${REASONING_TOP_P:-0.90}"
+export ACTION_TEMPERATURE="${ACTION_TEMPERATURE:-1.0}"
+export ACTION_TOP_P="${ACTION_TOP_P:-0.99}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
 
 # Default to --reasoning (Adaptive Thinking, recommended by upstream for real gameplay)
@@ -73,10 +74,10 @@ done
 
 EXTRA_ARGS=()
 [ "$HAS_MODE" -eq 0 ] && EXTRA_ARGS+=(--reasoning)
-[ "$HAS_WIN"  -eq 0 ] && EXTRA_ARGS+=(--action-window-frames 52)
+[ "$HAS_WIN"  -eq 0 ] && EXTRA_ARGS+=(--action-window-frames 48)
 if [ "$USE_REASONING" -eq 1 ]; then
     [ "$HAS_ROUNDS" -eq 0 ] && EXTRA_ARGS+=(--reasoning-history-rounds 12)
-    [ "$HAS_FORCE"  -eq 0 ] && EXTRA_ARGS+=(--force-thinking-steps 52)
+    [ "$HAS_FORCE"  -eq 0 ] && EXTRA_ARGS+=(--force-thinking-steps 48)
 fi
 [ "$HAS_HOST" -eq 0 ] && EXTRA_ARGS+=(--host 0.0.0.0)
 [ "$HAS_PORT" -eq 0 ] && EXTRA_ARGS+=(--port 8000)
