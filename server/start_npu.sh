@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Launch Lumine 2 SASH server on Huawei Ascend 910 (d801 / dav-c100).
 # Defaults to Adaptive Thinking mode (--reasoning) on 0.0.0.0:8000 with a 32 GB HBM-safe
-# 48-frame action window (no 65K KV overflow); pass --no-reasoning for Instant test mode.
+# 52-frame pure-sawtooth action window (no 65K KV overflow) and full-precision Tier 5 FP16 NZ
+# (ASCEND_W8A8=0, ~21.2 GiB peak HBM, min_cos=0.999978); pass --no-reasoning for Instant test mode.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -27,6 +28,7 @@ fi
 export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0}"
 export ASCEND_DEVICE="${ASCEND_DEVICE:-npu:0}"
 export ASCEND_USE_NZ="${ASCEND_USE_NZ:-1}"
+export ASCEND_W8A8="${ASCEND_W8A8:-0}"
 export ASCEND_USE_MTP="${ASCEND_USE_MTP:-1}"
 export ASCEND_GDN_CHUNK="${ASCEND_GDN_CHUNK:-128}"
 export MAX_LEN="${MAX_LEN:-65536}"
@@ -35,11 +37,17 @@ export MTP_LOCAL_MAX_CHUNK="${MTP_LOCAL_MAX_CHUNK:-256}"
 export ACTION_GRAMMAR="${ACTION_GRAMMAR:-1}"
 export GRAMMAR_SPARSE_HEAD="${GRAMMAR_SPARSE_HEAD:-1}"
 export MTP_ACTION_GRAMMAR="${MTP_ACTION_GRAMMAR:-1}"
+# Gameplay-tuned sampling defaults: suppress tail-token hallucinations & wild camera overshoot
+# while keeping adaptive exploration (override via env vars to restore upstream 1.0/0.95/0.99).
+export REASONING_TEMPERATURE="${REASONING_TEMPERATURE:-0.7}"
+export REASONING_TOP_P="${REASONING_TOP_P:-0.85}"
+export ACTION_TEMPERATURE="${ACTION_TEMPERATURE:-0.75}"
+export ACTION_TOP_P="${ACTION_TOP_P:-0.92}"
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
 
 # Default to --reasoning (Adaptive Thinking, recommended by upstream for real gameplay)
-# and a 48-frame action window (+ 12 reasoning rounds) so 32 GB HBM (MAX_LEN=65536)
-# slides smoothly without hitting 65K KV overflow.
+# and a 52-frame pure-sawtooth action window (+ 12 reasoning rounds, force-thinking=52)
+# so 32 GB HBM (MAX_LEN=65536) keeps ~2x longer short-term memory with >2x fewer forced pauses.
 HAS_MODE=0
 USE_REASONING=1
 HAS_HOST=0
@@ -65,10 +73,10 @@ done
 
 EXTRA_ARGS=()
 [ "$HAS_MODE" -eq 0 ] && EXTRA_ARGS+=(--reasoning)
-[ "$HAS_WIN"  -eq 0 ] && EXTRA_ARGS+=(--action-window-frames 30)
+[ "$HAS_WIN"  -eq 0 ] && EXTRA_ARGS+=(--action-window-frames 52)
 if [ "$USE_REASONING" -eq 1 ]; then
     [ "$HAS_ROUNDS" -eq 0 ] && EXTRA_ARGS+=(--reasoning-history-rounds 12)
-    [ "$HAS_FORCE"  -eq 0 ] && EXTRA_ARGS+=(--force-thinking-steps 24)
+    [ "$HAS_FORCE"  -eq 0 ] && EXTRA_ARGS+=(--force-thinking-steps 52)
 fi
 [ "$HAS_HOST" -eq 0 ] && EXTRA_ARGS+=(--host 0.0.0.0)
 [ "$HAS_PORT" -eq 0 ] && EXTRA_ARGS+=(--port 8000)

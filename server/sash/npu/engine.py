@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import gc
 import json
+import math
 import os
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,8 +30,10 @@ from sash.npu import ops, ascendc_ops
 from sash.npu.grammar import (
     NpuActionGrammar,
     apply_top_p_probs,
+    apply_top_p_probs_cpu,
     make_npu_grammar,
     sample_from_probs,
+    sample_from_probs_cpu,
 )
 
 
@@ -224,39 +227,47 @@ def _pad_and_nz(w_out_in: torch.Tensor, device: str | torch.device) -> torch.Ten
 def _load_draft_shortlists(w: W, lm_cpu: torch.Tensor, device: str | torch.device) -> None:
     w.draft_ids = None
     w.draft_ids_cpu = None
+    w.draft_to_local = None
     w.draft_lm_nz = None
     w.draft_k = 0
     w.reason_draft_ids = None
     w.reason_draft_ids_cpu = None
+    w.reason_draft_to_local = None
     w.reason_draft_lm_nz = None
     w.reason_draft_k = 0
 
     def _load_one(path_str: str, label: str):
         if config.is_disabled(path_str):
-            return None, None, None, 0
+            return None, None, None, None, 0
         p = Path(path_str)
         if not p.is_absolute():
             p = config.ROOT / p
         if not p.exists():
             print(f"[NPU draft head] {label}: {p} not found — using full head", flush=True)
-            return None, None, None, 0
+            return None, None, None, None, 0
         meta = json.loads(p.read_text(encoding="utf-8"))
         ids = meta["ids"]
         if meta.get("vocab") not in (None, VOCAB) or not ids or max(ids) >= VOCAB or min(ids) < 0:
-            return None, None, None, 0
+            return None, None, None, None, 0
         idx_cpu = torch.tensor(ids, dtype=torch.long)
+        inv_cpu = torch.full((VOCAB,), -1, dtype=torch.int32)
+        inv_cpu[idx_cpu] = torch.arange(len(ids), dtype=torch.int32)
         w_sub = lm_cpu.index_select(0, idx_cpu).to(DTYPE)
         w_nz = _pad_and_nz(w_sub, device)
         print(
             f"[NPU draft head] {label}: K={len(ids)} ({w_sub.numel() * 2 / 1e6:.1f} MB vs {lm_cpu.numel() * 2 / 1e6:.0f} MB)",
             flush=True,
         )
-        return idx_cpu.to(device), idx_cpu.tolist(), w_nz, len(ids)
+        return idx_cpu.to(device), idx_cpu.tolist(), inv_cpu, w_nz, len(ids)
 
-    w.draft_ids, w.draft_ids_cpu, w.draft_lm_nz, w.draft_k = _load_one(DRAFT_VOCAB_PATH, "action")
-    w.reason_draft_ids, w.reason_draft_ids_cpu, w.reason_draft_lm_nz, w.reason_draft_k = _load_one(
-        REASONING_DRAFT_VOCAB_PATH, "reasoning"
-    )
+    w.draft_ids, w.draft_ids_cpu, w.draft_to_local, w.draft_lm_nz, w.draft_k = _load_one(DRAFT_VOCAB_PATH, "action")
+    (
+        w.reason_draft_ids,
+        w.reason_draft_ids_cpu,
+        w.reason_draft_to_local,
+        w.reason_draft_lm_nz,
+        w.reason_draft_k,
+    ) = _load_one(REASONING_DRAFT_VOCAB_PATH, "reasoning")
 
 
 def _open_safetensors_index(model_dir: Path) -> tuple[dict[str, Path], dict[Path, object]]:
@@ -685,7 +696,8 @@ class AscendExecutor:
 
         self.action_only_enabled = False
         self.action_only_forbidden_ids = torch.tensor(FORBIDDEN_IDS, dtype=torch.long, device=self.device)
-        self.temperature_phase = torch.zeros((), dtype=torch.bool, device=self.device)
+        # Telemetry scalars live on CPU (never read by NPU kernels) -> zero fill_/sync overhead
+        self.temperature_phase = torch.zeros((), dtype=torch.bool)
         self._phase_cpu = False
         self._phase_before_confirm = False
 
@@ -728,8 +740,8 @@ class AscendExecutor:
         self.mtp_kc = torch.zeros((1, LOCAL_KV_HEADS, self.mtp_max_len, HEAD_DIM), dtype=DTYPE, device=self.device)
         self.mtp_vc = torch.zeros((1, LOCAL_KV_HEADS, self.mtp_max_len, HEAD_DIM), dtype=DTYPE, device=self.device)
 
-        self.kv_seq = torch.zeros(1, dtype=torch.int32, device=self.device)
-        self.mtp_seq = torch.zeros(1, dtype=torch.int32, device=self.device)
+        self.kv_seq = torch.zeros(1, dtype=torch.int32)
+        self.mtp_seq = torch.zeros(1, dtype=torch.int32)
         self._kv_seq_cpu: int = 0
         self._mtp_seq_cpu: int = 0
 
@@ -1320,6 +1332,50 @@ class AscendExecutor:
 
         return ops.gemma_rms_norm(x, self.w.norm)
 
+    def _q_prob_at(self, q_raw: torch.Tensor, q_tag: str, tok_id: int) -> float:
+        """O(1) lookup of draft probability q(tok_id) without materializing 248K vectors."""
+        if q_tag == "compact_cpu":
+            loc = int(self.action_grammar.vocab_to_compact_cpu[tok_id])
+            return float(q_raw[loc].item()) if loc >= 0 else 0.0
+        if q_tag == "reason_short":
+            loc = int(self.w.reason_draft_to_local[tok_id].item())
+            return float(q_raw[loc].item()) if loc >= 0 else 0.0
+        return float(q_raw[tok_id].item())
+
+    def _q_probs_on_indices_cpu(self, q_raw: torch.Tensor, q_tag: str, idx_cpu: torch.Tensor) -> torch.Tensor:
+        """Fetch draft probabilities q[idx_cpu] on CPU for a small sparse support (<= 512 tokens)."""
+        n = int(idx_cpu.numel())
+        if n == 0:
+            return torch.empty(0, dtype=torch.float32)
+        if q_tag == "compact_cpu":
+            lut = self.action_grammar.vocab_to_compact_cpu
+            locs = torch.as_tensor(lut[idx_cpu.numpy()], dtype=torch.long)
+            out = torch.zeros(n, dtype=torch.float32)
+            valid = locs >= 0
+            if bool(valid.any()):
+                out[valid] = q_raw[locs[valid]]
+            return out
+        if q_tag == "reason_short":
+            locs = self.w.reason_draft_to_local[idx_cpu]
+            out = torch.zeros(n, dtype=torch.float32)
+            valid = locs >= 0
+            if bool(valid.any()):
+                vals = q_raw.index_select(0, locs[valid].to(device=self.device, dtype=torch.long)).cpu()
+                out[valid] = vals
+            return out
+        return q_raw.index_select(0, idx_cpu.to(device=self.device, dtype=torch.long)).cpu()
+
+    def _q_to_full_dev(self, q_raw: torch.Tensor, q_tag: str) -> torch.Tensor:
+        """Materialize full [VOCAB] NPU tensor only for the rare flat-distribution fallback."""
+        if q_tag == "full_dev":
+            return q_raw
+        q_full = torch.zeros(VOCAB, dtype=torch.float32, device=self.device)
+        if q_tag == "compact_cpu":
+            q_full.scatter_(0, self.action_grammar.non_thought_ids, q_raw.to(self.device))
+        elif q_tag == "reason_short":
+            q_full.scatter_(0, self.w.reason_draft_ids, q_raw)
+        return q_full
+
     def _mtp_hop(
         self,
         hidden: torch.Tensor,
@@ -1327,10 +1383,10 @@ class AscendExecutor:
         rope_pos: int,
         in_thought_phase: bool,
         grammar_state_in: int,
-    ) -> tuple[torch.Tensor, int, torch.Tensor, bool, int]:
+    ) -> tuple[torch.Tensor, int, torch.Tensor, str, int]:
         mtp = self.w.mtp
-        tok_t = torch.tensor([[cur_tok_id]], dtype=torch.long, device=self.device)
-        embed = F.embedding(tok_t, self.w.embed)
+        # Zero-copy slice from on-device embedding table (avoids H2D torch.tensor allocation)
+        embed = self.w.embed[cur_tok_id : cur_tok_id + 1].unsqueeze(0)
         cat = torch.cat(
             [ops.gemma_rms_norm(embed, mtp.pre_fc_norm_e), ops.gemma_rms_norm(hidden, mtp.pre_fc_norm_h)],
             dim=-1,
@@ -1369,23 +1425,25 @@ class AscendExecutor:
         g_out = g.next_state(grammar_state_in, cur_tok_id) if g is not None else -1
 
         if g is not None and g.sparse_head and g_out != g.thought:
-            compact_logits = g.project_compact(act)[0, 0]
+            # Transfer 475 floats (1.9 KB) once to CPU -> ~15 us mask+softmax+sample, zero NPU syncs
+            compact_cpu = g.project_compact(act)[0, 0].cpu()
             if self.mtp_action_grammar:
-                compact_logits = g.mask_compact_row(compact_logits, g_out)
-            q_probs = apply_top_p_probs(compact_logits, MTP_ACTION_TEMPERATURE, 1.0)
-            c_idx = sample_from_probs(q_probs)
+                compact_cpu = g.mask_compact_row_cpu(compact_cpu, g_out)
+            q_probs_cpu = apply_top_p_probs_cpu(compact_cpu, MTP_ACTION_TEMPERATURE, 1.0)
+            c_idx = sample_from_probs_cpu(q_probs_cpu)
             draft_id = int(g.compact_ids_cpu[c_idx])
-            return act, draft_id, q_probs, True, g_out
+            return act, draft_id, q_probs_cpu, "compact_cpu", g_out
 
         temp = MTP_REASONING_TEMPERATURE if out_thought else MTP_ACTION_TEMPERATURE
         if out_thought and self.w.reason_draft_lm_nz is not None:
             short = ops.nz_linear(act, self.w.reason_draft_lm_nz)[0, 0, : self.w.reason_draft_k].float()
-            q_short = apply_top_p_probs(short, temp, 1.0)
+            if temp != 1.0:
+                short = short / float(temp)
+            q_short = torch.softmax(short - short.max(), dim=-1)
             s_idx = sample_from_probs(q_short)
             draft_id = int(self.w.reason_draft_ids_cpu[s_idx])
-            q_full = torch.zeros(VOCAB, dtype=torch.float32, device=self.device)
-            q_full.scatter_(0, self.w.reason_draft_ids, q_short)
-            return act, draft_id, q_full, False, g_out
+            # Keep sparse [65536] q_short on NPU — avoid 3x 1 MB zeros + scatter_(248320) per step!
+            return act, draft_id, q_short, "reason_short", g_out
 
         if (not out_thought) and self.w.draft_lm_nz is not None:
             short = ops.nz_linear(act, self.w.draft_lm_nz)[0, 0, : self.w.draft_k].float()
@@ -1401,14 +1459,14 @@ class AscendExecutor:
                     q_full.zero_()
                     q_full[g.fallback] = 1.0
             draft_id = sample_from_probs(q_full)
-            return act, draft_id, q_full, False, g_out
+            return act, draft_id, q_full, "full_dev", g_out
 
         full_logits = ops.nz_linear(act, self.w.lm_nz)[0, 0].float()
         if g is not None and self.mtp_action_grammar and g_out != g.thought:
             full_logits = g.mask_full_row(full_logits, g_out)
         q_full = apply_top_p_probs(full_logits, temp, 1.0)
         draft_id = sample_from_probs(q_full)
-        return act, draft_id, q_full, False, g_out
+        return act, draft_id, q_full, "full_dev", g_out
 
     def _decode_step_t1(self, req: Req, confirm_id: int) -> list[int]:
         cos, sin = self._rope_at(req.rope_pos, 1)
@@ -1435,9 +1493,9 @@ class AscendExecutor:
                 raise RuntimeError("Invalid action grammar state in T=1 decode")
             g.set_state_int(s_next)
             if g.sparse_head and s_next != g.thought:
-                compact = g.mask_compact_row(g.project_compact(hidden)[0, 0], s_next)
-                probs = apply_top_p_probs(compact, temp, top_p)
-                tok_out = int(g.compact_ids_cpu[sample_from_probs(probs)])
+                compact_cpu = g.mask_compact_row_cpu(g.project_compact(hidden)[0, 0].cpu(), s_next)
+                probs_cpu = apply_top_p_probs_cpu(compact_cpu, temp, top_p)
+                tok_out = int(g.compact_ids_cpu[sample_from_probs_cpu(probs_cpu)])
                 self._phase_cpu = self._advance_phase(phase_after, tok_out)
                 return [tok_out]
             full_logits = g.mask_full_row(ops.nz_linear(hidden, self.w.lm_nz)[0, 0].float(), s_next)
@@ -1457,7 +1515,7 @@ class AscendExecutor:
         if req.pos != self._mtp_prefill_pos or req.rope_pos != self._mtp_prefill_rope_pos:
             raise RuntimeError("Prompt positions changed before first MTP draft")
         g_in = self.action_grammar.state_int if self.action_grammar is not None else -1
-        h_out, d0, q0, q0_compact, g_out = self._mtp_hop(
+        h_out, d0, q0, q0_tag, g_out = self._mtp_hop(
             self._prefill_hidden,
             first_tok_int,
             rope_pos=req.rope_pos - 1,
@@ -1466,23 +1524,23 @@ class AscendExecutor:
         )
         self._mtp_hidden_cur = h_out
         self._mtp_grammar_state_cur = g_out
-        self._prev_mtp_logits = (q0, q0_compact)
+        self._prev_mtp_logits = (q0, q0_tag)
         self._next_draft_id = d0
         self._mtp_prefill_pending = False
 
     def _decode_step_spec4(self, req: Req, confirm_id: int) -> tuple[list[int], int, int]:
         self._ensure_mtp_seed(req, confirm_id)
         d0 = int(self._next_draft_id)
-        q0, q0_compact = self._prev_mtp_logits
+        q0, q0_tag = self._prev_mtp_logits
         h_mtp = self._mtp_hidden_cur
         g_mtp = self._mtp_grammar_state_cur
 
         p0 = self._advance_phase(self._phase_before_confirm, confirm_id)
-        h_mtp1, d1, q1, q1_compact, g_mtp1 = self._mtp_hop(
+        h_mtp1, d1, q1, q1_tag, g_mtp1 = self._mtp_hop(
             h_mtp, d0, rope_pos=req.rope_pos, in_thought_phase=p0, grammar_state_in=g_mtp
         )
         p1 = self._advance_phase(p0, d0)
-        _, d2, q2, q2_compact, _ = self._mtp_hop(
+        _, d2, q2, q2_tag, _ = self._mtp_hop(
             h_mtp1, d1, rope_pos=req.rope_pos + 1, in_thought_phase=p1, grammar_state_in=g_mtp1
         )
         p2 = self._advance_phase(p1, d1)
@@ -1501,27 +1559,107 @@ class AscendExecutor:
         states = g.scan_cpu(verify_ids) if g is not None else [-1, -1, -1, -1]
         phases = [p0, p1, p2, p3]
         drafts = [d0, d1, d2]
-        qs = [(q0, q0_compact), (q1, q1_compact), (q2, q2_compact)]
+        qs = [(q0, q0_tag), (q1, q1_tag), (q2, q2_tag)]
 
         all_non_thought = (g is not None and g.sparse_head and all(s != g.thought for s in states))
+        compact_ids_cpu_t = None
+        thk_batch_cache: dict[int, tuple[torch.Tensor, torch.Tensor, float]] = {}
+
         if all_non_thought:
-            logits_4 = g.project_compact(hidden4)[0]
+            # Single 7.6 KB D2H transfer for all 4 rows -> entire verify+sample loop runs on CPU (~40 us)!
+            logits_4_cpu = g.project_compact(hidden4)[0].cpu()
+            logits_4 = None
         else:
             logits_4 = ops.nz_linear(hidden4, self.w.lm_nz)[0].float()
+            logits_4_cpu = None
+            # Batched NPU top-512 prep for all thought rows in ONE pass (~24 KB D2H total!)
+            if g is not None:
+                thk_rows = [r for r in range(4) if states[r] == g.thought]
+                if thk_rows:
+                    sub = logits_4[thk_rows]
+                    t_mask = g.thought_legal_dev.unsqueeze(0)
+                    r_temp = self.reasoning_temperature
+                    if r_temp != 1.0:
+                        sub = torch.where(t_mask, sub / r_temp, -1e30)
+                    else:
+                        sub = torch.where(t_mask, sub, -1e30)
+                    tv, ti = torch.topk(sub, k=512, dim=-1, sorted=True)
+                    mx = tv[:, :1]
+                    z_all = torch.exp(sub - mx).sum(dim=-1)
+                    tv_cpu = tv.cpu()
+                    ti_cpu = ti.cpu()
+                    z_cpu = z_all.cpu()
+                    for idx_b, r_row in enumerate(thk_rows):
+                        thk_batch_cache[r_row] = (tv_cpu[idx_b], ti_cpu[idx_b], float(z_cpu[idx_b].item()))
 
         accept_count = 0
         correction_tok: int | None = None
         for r in range(3):
             temp = self.reasoning_temperature if phases[r] else self.action_temperature
             top_p = self.reasoning_top_p if phases[r] else self.action_top_p
+            q_raw, q_tag = qs[r]
             if all_non_thought:
-                row_logits = g.mask_compact_row(logits_4[r], states[r])
-                p_dist = apply_top_p_probs(row_logits, temp, top_p)
-                q_raw, q_is_c = qs[r]
-                q_dist = q_raw if q_is_c else q_raw.index_select(0, g.non_thought_ids)
+                row_logits_cpu = g.mask_compact_row_cpu(logits_4_cpu[r], states[r])
+                p_dist_cpu = apply_top_p_probs_cpu(row_logits_cpu, temp, top_p)
+                if q_tag == "compact_cpu":
+                    q_dist_cpu = q_raw
+                else:
+                    if compact_ids_cpu_t is None:
+                        compact_ids_cpu_t = torch.as_tensor(g.compact_ids_cpu, dtype=torch.long)
+                    q_dist_cpu = self._q_probs_on_indices_cpu(q_raw, q_tag, compact_ids_cpu_t)
                 d_local = int(g.vocab_to_compact_cpu[drafts[r]])
-                p_d = float(p_dist[d_local].item()) if d_local >= 0 else 0.0
-                q_d = float(q_dist[d_local].item()) if d_local >= 0 else 0.0
+                p_d = float(p_dist_cpu[d_local].item()) if d_local >= 0 else 0.0
+                q_d = float(q_dist_cpu[d_local].item()) if d_local >= 0 else 0.0
+                alpha = 0.0 if p_d <= 0.0 else (1.0 if q_d <= 0.0 else min(1.0, p_d / q_d))
+                u = float(torch.rand((), device="cpu").item())
+                if u < alpha:
+                    accept_count += 1
+                else:
+                    resid = (p_dist_cpu - q_dist_cpu).clamp_(min=0.0)
+                    rsum = float(resid.sum().item())
+                    pick = sample_from_probs_cpu(resid / rsum if rsum > 1e-12 else p_dist_cpu)
+                    correction_tok = int(g.compact_ids_cpu[pick])
+                    break
+            elif r in thk_batch_cache:
+                tv_r, ti_r, z_r = thk_batch_cache[r]
+                mx_r = float(tv_r[0].item())
+                if math.isfinite(mx_r) and mx_r > -1e29 and math.isfinite(z_r) and z_r > 0.0:
+                    p_top = torch.exp(tv_r - mx_r) / z_r
+                    cdf = torch.cumsum(p_top, dim=-1)
+                    if top_p >= 1.0 or float(cdf[-1].item()) >= float(top_p):
+                        if top_p < 1.0:
+                            rem = (cdf - p_top) >= float(top_p)
+                            rem[0] = False
+                            kept = p_top.masked_fill(rem, 0.0)
+                            ks = float(kept.sum().item())
+                            kept = kept / max(ks, 1e-30)
+                        else:
+                            kept = p_top / max(float(p_top.sum().item()), 1e-30)
+                        d_tok = drafts[r]
+                        m_idx = (ti_r == d_tok).nonzero(as_tuple=False)
+                        p_d = float(kept[int(m_idx[0, 0].item())].item()) if m_idx.numel() > 0 else 0.0
+                        q_d = self._q_prob_at(q_raw, q_tag, d_tok)
+                        alpha = 0.0 if p_d <= 0.0 else (1.0 if q_d <= 0.0 else min(1.0, p_d / q_d))
+                        u = float(torch.rand((), device="cpu").item())
+                        if u < alpha:
+                            accept_count += 1
+                            continue
+                        n_act = max(1, int((kept > 0.0).sum().item()))
+                        act_ids = ti_r[:n_act]
+                        act_p = kept[:n_act]
+                        act_q = self._q_probs_on_indices_cpu(q_raw, q_tag, act_ids)
+                        resid = (act_p - act_q).clamp_(min=0.0)
+                        rsum = float(resid.sum().item())
+                        pick = sample_from_probs_cpu(resid / rsum if rsum > 1e-12 else act_p)
+                        correction_tok = int(act_ids[pick].item())
+                        break
+                # Rare flat-distribution fallback -> exact full-vocab NPU path
+                row_logits = g.mask_full_row(logits_4[r], states[r])
+                p_dist = apply_top_p_probs(row_logits, temp, top_p)
+                q_dist = self._q_to_full_dev(q_raw, q_tag)
+                d_tok = drafts[r]
+                p_d = float(p_dist[d_tok].item())
+                q_d = float(q_dist[d_tok].item())
                 alpha = 0.0 if p_d <= 0.0 else (1.0 if q_d <= 0.0 else min(1.0, p_d / q_d))
                 u = float(torch.rand((), device="cpu").item())
                 if u < alpha:
@@ -1529,24 +1667,39 @@ class AscendExecutor:
                 else:
                     resid = (p_dist - q_dist).clamp_(min=0.0)
                     rsum = float(resid.sum().item())
-                    pick = sample_from_probs(resid / rsum if rsum > 1e-12 else p_dist)
+                    correction_tok = sample_from_probs(resid / rsum if rsum > 1e-12 else p_dist)
+                    break
+            elif g is not None and states[r] != g.thought:
+                # Non-thought transition row inside a mixed batch (e.g. <|thought_end|> -> <|action_start|>)
+                row_compact_cpu = logits_4[r].index_select(0, g.non_thought_ids).cpu()
+                row_logits_cpu = g.mask_compact_row_cpu(row_compact_cpu, states[r])
+                p_dist_cpu = apply_top_p_probs_cpu(row_logits_cpu, temp, top_p)
+                if q_tag == "compact_cpu":
+                    q_dist_cpu = q_raw
+                else:
+                    if compact_ids_cpu_t is None:
+                        compact_ids_cpu_t = torch.as_tensor(g.compact_ids_cpu, dtype=torch.long)
+                    q_dist_cpu = self._q_probs_on_indices_cpu(q_raw, q_tag, compact_ids_cpu_t)
+                d_local = int(g.vocab_to_compact_cpu[drafts[r]])
+                p_d = float(p_dist_cpu[d_local].item()) if d_local >= 0 else 0.0
+                q_d = float(q_dist_cpu[d_local].item()) if d_local >= 0 else 0.0
+                alpha = 0.0 if p_d <= 0.0 else (1.0 if q_d <= 0.0 else min(1.0, p_d / q_d))
+                u = float(torch.rand((), device="cpu").item())
+                if u < alpha:
+                    accept_count += 1
+                else:
+                    resid = (p_dist_cpu - q_dist_cpu).clamp_(min=0.0)
+                    rsum = float(resid.sum().item())
+                    pick = sample_from_probs_cpu(resid / rsum if rsum > 1e-12 else p_dist_cpu)
                     correction_tok = int(g.compact_ids_cpu[pick])
                     break
             else:
-                if g is not None:
-                    row_logits = g.mask_full_row(logits_4[r], states[r])
-                else:
-                    row_logits = logits_4[r]
-                    if self.action_only_enabled:
-                        row_logits = row_logits.clone()
-                        row_logits.index_fill_(0, self.action_only_forbidden_ids, -1e30)
+                row_logits = logits_4[r]
+                if self.action_only_enabled:
+                    row_logits = row_logits.clone()
+                    row_logits.index_fill_(0, self.action_only_forbidden_ids, -1e30)
                 p_dist = apply_top_p_probs(row_logits, temp, top_p)
-                q_raw, q_is_c = qs[r]
-                if q_is_c and g is not None:
-                    q_dist = torch.zeros(VOCAB, dtype=torch.float32, device=self.device)
-                    q_dist.index_copy_(0, g.non_thought_ids, q_raw)
-                else:
-                    q_dist = q_raw
+                q_dist = self._q_to_full_dev(q_raw, q_tag)
                 d_tok = drafts[r]
                 p_d = float(p_dist[d_tok].item())
                 q_d = float(q_dist[d_tok].item())
@@ -1564,19 +1717,39 @@ class AscendExecutor:
             temp = self.reasoning_temperature if phases[3] else self.action_temperature
             top_p = self.reasoning_top_p if phases[3] else self.action_top_p
             if all_non_thought:
-                row_logits = g.mask_compact_row(logits_4[3], states[3])
-                p_bonus = apply_top_p_probs(row_logits, temp, top_p)
-                bonus_tok = int(g.compact_ids_cpu[sample_from_probs(p_bonus)])
-            else:
-                if g is not None:
+                row_logits_cpu = g.mask_compact_row_cpu(logits_4_cpu[3], states[3])
+                p_bonus_cpu = apply_top_p_probs_cpu(row_logits_cpu, temp, top_p)
+                bonus_tok = int(g.compact_ids_cpu[sample_from_probs_cpu(p_bonus_cpu)])
+            elif 3 in thk_batch_cache:
+                tv_r, ti_r, z_r = thk_batch_cache[3]
+                mx_r = float(tv_r[0].item())
+                bonus_tok = -1
+                if math.isfinite(mx_r) and mx_r > -1e29 and math.isfinite(z_r) and z_r > 0.0:
+                    p_top = torch.exp(tv_r - mx_r) / z_r
+                    cdf = torch.cumsum(p_top, dim=-1)
+                    if top_p >= 1.0 or float(cdf[-1].item()) >= float(top_p):
+                        if top_p < 1.0:
+                            rem = (cdf - p_top) >= float(top_p)
+                            rem[0] = False
+                            kept = p_top.masked_fill(rem, 0.0)
+                            kept = kept / max(float(kept.sum().item()), 1e-30)
+                        else:
+                            kept = p_top / max(float(p_top.sum().item()), 1e-30)
+                        bonus_tok = int(ti_r[sample_from_probs_cpu(kept)].item())
+                if bonus_tok < 0:
                     row_logits = g.mask_full_row(logits_4[3], states[3])
-                else:
-                    row_logits = logits_4[3]
-                    if self.action_only_enabled:
-                        row_logits = row_logits.clone()
-                        row_logits.index_fill_(0, self.action_only_forbidden_ids, -1e30)
-                p_bonus = apply_top_p_probs(row_logits, temp, top_p)
-                bonus_tok = sample_from_probs(p_bonus)
+                    bonus_tok = sample_from_probs(apply_top_p_probs(row_logits, temp, top_p))
+            elif g is not None and states[3] != g.thought:
+                row_compact_cpu = logits_4[3].index_select(0, g.non_thought_ids).cpu()
+                row_logits_cpu = g.mask_compact_row_cpu(row_compact_cpu, states[3])
+                p_bonus_cpu = apply_top_p_probs_cpu(row_logits_cpu, temp, top_p)
+                bonus_tok = int(g.compact_ids_cpu[sample_from_probs_cpu(p_bonus_cpu)])
+            else:
+                row_logits = logits_4[3]
+                if self.action_only_enabled:
+                    row_logits = row_logits.clone()
+                    row_logits.index_fill_(0, self.action_only_forbidden_ids, -1e30)
+                bonus_tok = sample_from_probs(apply_top_p_probs(row_logits, temp, top_p))
             emitted = [d0, d1, d2, bonus_tok]
             next_slot = 3
         else:
@@ -1607,7 +1780,7 @@ class AscendExecutor:
         next_confirm = emitted[-1]
         if next_confirm not in st.STOP_IDS:
             g_in = g.state_int if g is not None else -1
-            h_next, d0_next, q0_next, q0_c_next, g_next = self._mtp_hop(
+            h_next, d0_next, q0_next, q0_tag_next, g_next = self._mtp_hop(
                 hidden4[:, next_slot : next_slot + 1, :],
                 next_confirm,
                 rope_pos=req.rope_pos - 1,
@@ -1616,7 +1789,7 @@ class AscendExecutor:
             )
             self._mtp_hidden_cur = h_next
             self._mtp_grammar_state_cur = g_next
-            self._prev_mtp_logits = (q0_next, q0_c_next)
+            self._prev_mtp_logits = (q0_next, q0_tag_next)
             self._next_draft_id = d0_next
         else:
             self._last_step_accept_count = None

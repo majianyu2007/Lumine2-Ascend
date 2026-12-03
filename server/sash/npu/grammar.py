@@ -18,6 +18,47 @@ from sash.protocol.action_grammar import INVALID, CompiledGrammar, build_from_to
 from sash.npu.ops import to_nz_weight, nz_linear
 
 
+def apply_top_p_probs_cpu(logits_f32_cpu: torch.Tensor, temperature: float, top_p: float) -> torch.Tensor:
+    """Exact FP32 temperature + top-p on a small 1D CPU tensor (e.g. 475 action tokens).
+
+    Zero NPU kernel launches and zero host-device sync stalls (~10 us on CPU).
+    """
+    x = logits_f32_cpu
+    if temperature != 1.0:
+        valid = x > -1e29
+        x = torch.where(valid, x / float(temperature), x)
+    mx = float(x.max().item())
+    if not math.isfinite(mx) or mx <= -1e29:
+        p = torch.zeros_like(x)
+        p[0] = 1.0
+        return p
+    probs = torch.softmax(x - mx, dim=-1)
+    if top_p < 1.0 and probs.numel() > 1:
+        sorted_p, sorted_idx = torch.sort(probs, descending=True)
+        cdf = torch.cumsum(sorted_p, dim=-1)
+        remove_sorted = (cdf - sorted_p) >= float(top_p)
+        remove_sorted[0] = False
+        if bool(remove_sorted.any()):
+            sorted_p = sorted_p.masked_fill(remove_sorted, 0.0)
+            s = float(sorted_p.sum().item())
+            if s > 1e-30:
+                sorted_p = sorted_p / s
+            probs = torch.zeros_like(probs).scatter_(0, sorted_idx, sorted_p)
+    return probs
+
+
+def sample_from_probs_cpu(probs_cpu: torch.Tensor) -> int:
+    """Sample a single index from a 1D FP32 CPU probability vector (~5 us)."""
+    n = probs_cpu.numel()
+    if n <= 1:
+        return 0
+    pc = probs_cpu.clamp(min=0.0)
+    s = float(pc.sum().item())
+    if not math.isfinite(s) or s <= 0.0:
+        return int(pc.argmax().item())
+    return int(torch.multinomial(pc, num_samples=1).item())
+
+
 def apply_top_p_probs(logits_f32: torch.Tensor, temperature: float, top_p: float) -> torch.Tensor:
     """Convert FP32 1D logits -> exact FP32 probability vector with temperature & top-p."""
     x = logits_f32
@@ -106,9 +147,11 @@ class NpuActionGrammar:
         self.fallback: int = int(compiled.metadata["marker_ids"][st.ACTION_END])
 
         self._state_int: int = self.initial_state_int
-        self.state = torch.full((), self.initial_state_int, dtype=torch.int32, device=self.device)
-        self.invalid_commit = torch.zeros((), dtype=torch.bool, device=self.device)
-        self.initial = torch.full((1,), self.initial_state_int, dtype=torch.int32, device=self.device)
+        # Scalar telemetry tensors live on CPU (never consumed by NPU kernels) to avoid
+        # NPU fill_ kernel launches and D2H .item() pipeline stalls on every decode step.
+        self.state = torch.full((), self.initial_state_int, dtype=torch.int32)
+        self.invalid_commit = torch.zeros((), dtype=torch.bool)
+        self.initial = torch.full((1,), self.initial_state_int, dtype=torch.int32)
 
         # Complete sorted union of tokens legal from ANY non-thought state
         # (initial, expect_action, action, done, closed, tail, fallback).
@@ -122,9 +165,10 @@ class NpuActionGrammar:
         self.vocab_to_compact_cpu = compiled.token_to_column.copy()
         self.fallback_compact_idx: int = int(self.vocab_to_compact_cpu[self.fallback])
 
-        # Precompute legal boolean mask [num_states, compact_k] on device (tiny ~40 KB)
+        # Precompute legal boolean mask [num_states, compact_k] on both device & CPU (~40 KB)
         legal_compact = compiled.transitions >= 0  # [S, K] bool
-        self.legal_compact_dev = torch.as_tensor(legal_compact.copy(), dtype=torch.bool, device=self.device)
+        self.legal_compact_cpu = torch.as_tensor(legal_compact.copy(), dtype=torch.bool)
+        self.legal_compact_dev = self.legal_compact_cpu.to(self.device)
 
         # Initial-state legal token IDs (typically 2: action_start, thought_start)
         init_cols = (compiled.transitions[self.initial_state_int] >= 0).nonzero()[0]
@@ -196,6 +240,18 @@ class NpuActionGrammar:
         assert self.short_lm_nz is not None
         out = nz_linear(hidden, self.short_lm_nz)[..., : self.compact_k]
         return out.float()
+
+    def mask_compact_row_cpu(self, compact_logits_cpu_f32: torch.Tensor, state: int) -> torch.Tensor:
+        """Mask a 1D [compact_k] FP32 CPU logit row for a non-thought state (~2 us)."""
+        if 0 <= state < self.num_states and state != self.thought:
+            allowed = self.legal_compact_cpu[state]
+            masked = torch.where(allowed, compact_logits_cpu_f32, -1e30)
+            if not bool(allowed.any()):
+                masked[self.fallback_compact_idx] = 0.0
+            return masked
+        out = torch.full_like(compact_logits_cpu_f32, -1e30)
+        out[self.fallback_compact_idx] = 0.0
+        return out
 
     def mask_compact_row(self, compact_logits_f32: torch.Tensor, state: int) -> torch.Tensor:
         """Mask a 1D [compact_k] FP32 logit row for a non-thought state."""

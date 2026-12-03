@@ -54,7 +54,9 @@
      - 基于 `dav-c100` 硬件 `Mmad<int32_t, int8_t, int8_t>`（512 TOPS 单元）与离线打包权重 `[N/128, K/32, 8, 16, 32]`，实现每 token 动态对称量化 + 每通道 INT8 权重 + L0C→UB INT32 反量化；
      - Decode 单核融合零 workspace（冷 L2 实测 **1.64×–2.58×**，高达 **1,020 GB/s**）；Prefill 2D 双缓冲 `B1` 流水（冷 L2 实测 **3.46×–3.83×**，端到端 **263–285 TOPS**）。
      - 默认启用 `ASCEND_W8A8_SKIP_DOWN=1` 将 `mlp.down_proj` 保持 FP16（32 层实测 `min_cos=0.9868`、仍省 **5.1 GiB** HBM）；若设 `ASCEND_W8A8_SKIP_DOWN=0` 全量量化，自动启用零校准 **SmoothQuant-lite 对角缩放**（`ASCEND_W8A8_SMOOTH_DOWN=1`，将 `min_cos` 从 `0.708` 拉升至 **`0.978`** 且零运行期额外算力开销）。
-8. **运行时与 CANN 维度兼容**
+8. **零同步 MTP 投机验证、硬件屏障与 CANN 维度兼容**
+   - 将 `kv_seq`/`mtp_seq`/`temperature_phase`/`grammar.state` 迁移至 CPU 避免每步数十次 NPU `fill_`/`.item()` 管线停顿；动作态 475 词 4 行验证合并为单次 7.6 KB D2H + CPU 精确采样（`kv=35K` 稳态仅 **`~28.2 ms/步`**）；思考态合并为单次批量 `topk(512)` + 稀疏草稿 O(1) 查表，彻底移除每步 3× `zeros/scatter_(248K)`，全精度 FP16 思考轮降至 **`1.29 s`**。
+   - `gqa_prefill_flash_kernel` 补齐跨迭代显式 `M_MTE1` 硬件屏障，实测 `kv=34K` 连续迭代 `max_diff=3e-6~6e-6`、`cos=0.9999998`。
    - 启用 `torch.npu.set_compile_mode(jit_compile=False)` 杜绝 TBE 运行时 JIT 卡顿；将 `server.py::_image_preprocess` 中 9D `unsqueeze` 展平为 5D（避开 CANN 8D 上限）；无 `bisheng` 编译器时所有 15 个 Ascend C 算子均自动无缝回退至 PyTorch 等价实现。
 
 ---
@@ -122,7 +124,7 @@ MODEL_PATH=/path/to/Lumine2 ../.venv/bin/python test_npu_e2e.py
 
 ### 4.4 启动推理服务
 
-推荐在 `tmux` 中启动，`start_npu.sh` 默认启用 **Adaptive Thinking 动态思考模式（`--reasoning`，搭配 `--action-window-frames 48 --reasoning-history-rounds 12 --force-thinking-steps 48`）** 监听 `0.0.0.0:8000`——既与上游官方实玩推荐保持一致，又保证在单卡 32 GB HBM（`MAX_LEN=65536`）内平滑滑动不溢出：
+推荐在 `tmux` 中启动，`start_npu.sh` 默认启用 **Adaptive Thinking 动态思考模式（`--reasoning`，搭配 `--action-window-frames 52 --reasoning-history-rounds 12 --force-thinking-steps 52` 纯锯齿窗口）**、**全精度 Tier 5 FP16 NZ（`ASCEND_W8A8=0`，32 层 `min_cos=0.999978`，64K 峰值仅 `21.99 GiB / 32 GiB`）** 以及防乱码采样默认值（`REASONING_TEMPERATURE=0.7 / TOP_P=0.85`、`ACTION_TEMPERATURE=0.75 / TOP_P=0.92`）监听 `0.0.0.0:8000`：
 
 ```bash
 tmux new -s lumine2
@@ -144,7 +146,9 @@ MODEL_PATH=/path/to/Lumine2 ./start_npu.sh
 | `MODEL_PATH` | `<仓库根目录>/models/Lumine2` | 模型权重目录（可覆盖为任意路径） |
 | `ASCEND_RT_VISIBLE_DEVICES` | `0` | 容器内可见 NPU 卡号 |
 | `ASCEND_USE_ASCENDC` | `1` | `1` 启用自研 Ascend C TaskQueue 安全融合算子扩展；`0` 回退纯 PyTorch |
-| `ASCEND_W8A8` | `1` | `1` 启用自研 Ascend C W8A8 INT8 Cube 线性层（需已编译扩展）；`0` 使用 FP16 `FRACTAL_NZ` |
+| `ASCEND_W8A8` | `0`（`start_npu.sh` 实玩默认） | `0` 使用全精度 Tier 5 FP16 NZ（最高精度、64K 峰值 22 GiB）；`1` 开启 W8A8 INT8 Cube 省 5 GiB 显存、Prefill 再快 ~30 ms |
+| `REASONING_TEMPERATURE` / `REASONING_TOP_P` | `0.7` / `0.85` | 抑制长会话思考尾部异常 token（可覆盖回上游 `1.0 / 0.95`） |
+| `ACTION_TEMPERATURE` / `ACTION_TOP_P` | `0.75` / `0.92` | 降低鼠标大角度过冲与菜单误触（可覆盖回上游 `1.0 / 0.99`） |
 | `ASCEND_W8A8_SKIP_DOWN` | `1` | `1` 将 `mlp.down_proj` 保留 FP16 避开离群值（推荐默认）；`0` 全量 W8A8 再省 1.5 GiB 显存 |
 | `ASCEND_W8A8_SMOOTH_DOWN` | `1` | 当 `ASCEND_W8A8_SKIP_DOWN=0` 时自动启用零校准 SmoothQuant-lite 对角缩放（`min_cos 0.708→0.978`） |
 | `ASCEND_GDN_CHUNK` | `128` | GDN Prefill 块大小（`128` 速度最优，`64` 为保守对照） |

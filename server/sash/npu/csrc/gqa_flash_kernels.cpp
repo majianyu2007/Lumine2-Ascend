@@ -771,6 +771,7 @@ extern "C" __global__ __aicore__ void gqa_prefill_flash_kernel(
             }
             SetFlag<HardEvent::MTE3_MTE1>(EVENT_ID0);
         }
+        SetFlag<HardEvent::M_MTE1>(EVENT_ID2); // l0bHalf0/l0bHalf1 & l0aQHalf free for kb=0
 
         for (uint32_t kb = 0; kb < numKvBlks; ++kb) {
             const uint32_t kvPos0 = kb * GQA_PRE_BC;
@@ -783,6 +784,7 @@ extern "C" __global__ __aicore__ void gqa_prefill_flash_kernel(
             LocalTensor<half> b1KNxt = kPong ? b1K1 : b1K0;
 
             WaitFlag<HardEvent::MTE3_MTE1>(kCurEv);
+            WaitFlag<HardEvent::M_MTE1>(EVENT_ID2); // ensure previous Mmad(O) finished reading l0bHalf0/1
 
             // Load K0 (d=0..127) -> l0bHalf0 and Q0 -> l0aQHalf -> Cube S0
             LoadData(l0bHalf0, b1KCur[0], LoadData2DParams(0, 8 * GQA_PRE_BC_BLKS, 1, 0, 0, false, 0));
@@ -1001,6 +1003,7 @@ extern "C" __global__ __aicore__ void gqa_prefill_flash_kernel(
             SetFlag<HardEvent::M_V>(EVENT_ID1);
             Mmad(l0cO[8 * sliceElems], l0aP, l0bHalf1, pO);
             SetFlag<HardEvent::M_V>(EVENT_ID2);
+            SetFlag<HardEvent::M_MTE1>(EVENT_ID2); // l0bHalf0/1 & l0aP free for next kb
 
             // Overlap: pack prefetched K[kb+1] into b1KNxt WHILE Cube runs O_half0 & O_half1!
             if (kb + 1 < numKvBlks) {
@@ -1097,6 +1100,7 @@ extern "C" __global__ __aicore__ void gqa_prefill_flash_kernel(
             SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
         }
+        WaitFlag<HardEvent::M_MTE1>(EVENT_ID2);
 
         // 3. Epilogue: O_acc /= lOldF32 -> FP16 -> scatter [G=4, validToks, 256] to outGm [T, 16, 256]
         Div(alphaF32, onesF32, lOldF32, brCur);
