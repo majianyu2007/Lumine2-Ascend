@@ -63,11 +63,13 @@
 
 **Real-Time Inference Speed & VRAM** (one new frame every 200 ms; routine actions must respond within **200 ms**):
 
-| Deployment Tier | Full-Context Step Time | Speedup vs. BF16 | Peak VRAM | Live Gameplay Experience |
+| Deployment Tier | Full-Context Step Time | Speedup vs. Baseline | Peak VRAM / HBM | Live Gameplay Experience |
 |---|---:|---:|---:|---|
 | **Local 1× RTX 5090 D v2 (24 GB)** | 156 ms | 4.79× | 14.1 GB | Game and model on one GPU, playing while inferring: **136 ms** avg per step, **99.6%** of actions respond within 200 ms |
 | **Remote 1× H100 (TP=1)** | 100 ms | 5.55× | 14.2 GB | Game on PC, model deployed remotely: **77–100 ms** per step (+~7 ms network), smooth real-time play |
 | **Remote 2× H100 (TP=2)** | 73 ms | 7.59× | 9.0 GB / GPU | Game on PC, model across 2 remote GPUs: **69–73 ms** per step, **100%** of actions respond within 200 ms |
+| **Remote 1× Ascend 910 `d801` (W8A8, 32 GB)** | 410–525 ms | **2.39×** *(vs. NPU FP16)* | 16.9 GiB *(64K)* | 1st-gen 2019 NPU (30 AI Cores, no native FP8): **375–410 ms** warm 3-step / **525 ms** avg in 10K-turn live Genshin (~1.8–2.5 Hz); thinking **1.48 s** |
+| **Remote 1× Ascend 910 `d801` (Full FP16, 32 GB)** | 450–540 ms | **2.18×** *(vs. NPU FP16)* | 22.0 GiB *(64K)* | Zero quantization loss (`min_cos=0.999978`), default for gameplay (`start_npu.sh`): **450 ms** warm / **540 ms** live avg (~1.8 Hz), thinking **1.29–1.56 s** |
 
 <a id="quick-start"></a>
 
