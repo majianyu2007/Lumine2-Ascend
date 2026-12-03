@@ -34,13 +34,23 @@ uv pip install --python "$VENV_DIR/bin/python" --no-deps "torchvision==0.19.0"
 SITE_DIR="$("$VENV_DIR/bin/python" -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
 echo "$SCRIPT_DIR" > "$SITE_DIR/sash_editable.pth"
 
+# Build custom Ascend C fused kernels (dav-c100) if bisheng compiler is available
+if [ -x "$SCRIPT_DIR/sash/npu/csrc/build_ascendc.sh" ] && (command -v bisheng >/dev/null 2>&1 || [ -x "${ASCEND_TOOLKIT_HOME:-/usr/local/Ascend/ascend-toolkit/latest}/compiler/ccec_compiler/bin/bisheng" ]); then
+    echo "[Lumine2-Ascend] Building custom Ascend C fused kernels ..."
+    bash "$SCRIPT_DIR/sash/npu/csrc/build_ascendc.sh" || echo "[Lumine2-Ascend] WARNING: Ascend C build failed; will fall back to PyTorch ops."
+else
+    echo "[Lumine2-Ascend] bisheng not found; skipping optional Ascend C kernel build (PyTorch fallback active)."
+fi
+
 "$VENV_DIR/bin/python" -c '
 import torch, torch_npu, torchvision, numpy, tokenizers, safetensors, fastapi
 import sash.server as srv
+from sash.npu import ascendc_ops
 print("[Lumine2-Ascend] Install OK:",
       "torch=", torch.__version__,
       "torch_npu=", torch_npu.__version__,
       "numpy=", numpy.__version__,
       "npu_count=", torch.npu.device_count(),
-      "_USE_NPU=", srv._USE_NPU)
+      "_USE_NPU=", srv._USE_NPU,
+      "ascendc=", ascendc_ops.is_available())
 '

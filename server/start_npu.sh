@@ -28,7 +28,7 @@ export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0}"
 export ASCEND_DEVICE="${ASCEND_DEVICE:-npu:0}"
 export ASCEND_USE_NZ="${ASCEND_USE_NZ:-1}"
 export ASCEND_USE_MTP="${ASCEND_USE_MTP:-1}"
-export ASCEND_GDN_CHUNK="${ASCEND_GDN_CHUNK:-64}"
+export ASCEND_GDN_CHUNK="${ASCEND_GDN_CHUNK:-128}"
 export MAX_LEN="${MAX_LEN:-65536}"
 export MTP_KV_LEN="${MTP_KV_LEN:-8192}"
 export MTP_LOCAL_MAX_CHUNK="${MTP_LOCAL_MAX_CHUNK:-256}"
@@ -65,10 +65,10 @@ done
 
 EXTRA_ARGS=()
 [ "$HAS_MODE" -eq 0 ] && EXTRA_ARGS+=(--reasoning)
-[ "$HAS_WIN"  -eq 0 ] && EXTRA_ARGS+=(--action-window-frames 48)
+[ "$HAS_WIN"  -eq 0 ] && EXTRA_ARGS+=(--action-window-frames 30)
 if [ "$USE_REASONING" -eq 1 ]; then
     [ "$HAS_ROUNDS" -eq 0 ] && EXTRA_ARGS+=(--reasoning-history-rounds 12)
-    [ "$HAS_FORCE"  -eq 0 ] && EXTRA_ARGS+=(--force-thinking-steps 48)
+    [ "$HAS_FORCE"  -eq 0 ] && EXTRA_ARGS+=(--force-thinking-steps 24)
 fi
 [ "$HAS_HOST" -eq 0 ] && EXTRA_ARGS+=(--host 0.0.0.0)
 [ "$HAS_PORT" -eq 0 ] && EXTRA_ARGS+=(--port 8000)

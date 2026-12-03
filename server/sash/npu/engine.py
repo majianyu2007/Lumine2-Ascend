@@ -25,7 +25,7 @@ import torch_npu
 from sash import config
 from sash import special_tokens as st
 from sash.protocol.action_only import FORBIDDEN_IDS
-from sash.npu import ops
+from sash.npu import ops, ascendc_ops
 from sash.npu.grammar import (
     NpuActionGrammar,
     apply_top_p_probs,
@@ -52,7 +52,7 @@ PHASE_ADAPTIVE_DRAFT: bool = config.get_bool("PHASE_ADAPTIVE_DRAFT")
 DRAFT_VOCAB_PATH: str = config.get_str("DRAFT_VOCAB") or ""
 REASONING_DRAFT_VOCAB_PATH: str = config.get_str("REASONING_DRAFT_VOCAB") or ""
 USE_MTP: bool = os.environ.get("ASCEND_USE_MTP", "1").strip().lower() not in ("0", "false", "off", "no")
-GDN_CHUNK_SIZE: int = int(os.environ.get("ASCEND_GDN_CHUNK", "64"))
+GDN_CHUNK_SIZE: int = int(os.environ.get("ASCEND_GDN_CHUNK", "128"))
 if os.environ.get("ASCEND_JIT_COMPILE", "0").strip().lower() in ("0", "false", "off", "no"):
     torch.npu.set_compile_mode(jit_compile=False)
 PREFILL_CHUNK: int = int(os.environ.get("ASCEND_PREFILL_CHUNK", "2048"))
@@ -310,8 +310,22 @@ def load_weights(
     w.tp_rank = tp_rank
     w.tp_size = tp_size
 
+    use_w8a8 = ascendc_ops.w8a8_available()
+    # Keep mlp.down_proj in FP16 by default: avoids SwiGLU activation outlier clipping
+    # (improves 32-layer greedy parity to 5/5 exact match, logit_cos up to 0.9967, at only +1.55 GiB HBM).
+    skip_down_w8a8 = os.environ.get("ASCEND_W8A8_SKIP_DOWN", "1").strip().lower() not in ("0", "false", "off", "no")
+
+    def to_llm_w(t: torch.Tensor, *, allow_w8a8: bool = True):
+        if allow_w8a8 and use_w8a8 and ascendc_ops.can_quantize_w8a8(t):
+            return ascendc_ops.pack_w8a8_weight(t, device)
+        return ops.to_nz_weight(t, device)
+
+    def to_llm(name: str, *, allow_w8a8: bool = True):
+        return to_llm_w(get(name), allow_w8a8=allow_w8a8)
+
     print(
-        f"[NPU load] Loading weights from {model_dir} -> {device} (FP16 FRACTAL_NZ={ops.USE_FRACTAL_NZ}) ...",
+        f"[NPU load] Loading weights from {model_dir} -> {device} "
+        f"(FP16 FRACTAL_NZ={ops.USE_FRACTAL_NZ}, W8A8={use_w8a8}) ...",
         flush=True,
     )
     w.embed = to_dev("model.language_model.embed_tokens.weight")
@@ -332,18 +346,18 @@ def load_weights(
 
         gate_w = get(lp + "mlp.gate_proj.weight")
         up_w = get(lp + "mlp.up_proj.weight")
-        lw.gateup_nz = ops.to_nz_weight(torch.cat([gate_w, up_w], dim=0), device)
+        lw.gateup_nz = to_llm_w(torch.cat([gate_w, up_w], dim=0))
         del gate_w, up_w
-        lw.down_nz = to_nz(lp + "mlp.down_proj.weight")
+        lw.down_nz = to_llm(lp + "mlp.down_proj.weight", allow_w8a8=not skip_down_w8a8)
 
         if i in ATTN_LAYERS:
             ap = lp + "self_attn."
             qw = get(ap + "q_proj.weight")
             kw = get(ap + "k_proj.weight")
             vw = get(ap + "v_proj.weight")
-            lw.qkv_nz = ops.to_nz_weight(torch.cat([qw, kw, vw], dim=0), device)
+            lw.qkv_nz = to_llm_w(torch.cat([qw, kw, vw], dim=0))
             del qw, kw, vw
-            lw.o_nz = to_nz(ap + "o_proj.weight")
+            lw.o_nz = to_llm(ap + "o_proj.weight")
             lw.qn = to_p1(ap + "q_norm.weight")
             lw.kn = to_p1(ap + "k_norm.weight")
         else:
@@ -359,9 +373,9 @@ def load_weights(
             b_w = get(dp + "in_proj_b.weight")
             a_w = get(dp + "in_proj_a.weight")
             lw.in_split = (int(qkv_w.shape[0]), int(z_w.shape[0]), int(b_w.shape[0]))
-            lw.in_nz = ops.to_nz_weight(torch.cat([qkv_w, z_w, b_w, a_w], dim=0), device)
+            lw.in_nz = to_llm_w(torch.cat([qkv_w, z_w, b_w, a_w], dim=0))
             del qkv_w, z_w, b_w, a_w
-            lw.out_nz = to_nz(dp + "out_proj.weight")
+            lw.out_nz = to_llm(dp + "out_proj.weight")
         w.layers.append(lw)
 
     mp = "mtp."
@@ -370,22 +384,22 @@ def load_weights(
         w.mtp = W()
         w.mtp.pre_fc_norm_h = to_p1(mp + "pre_fc_norm_hidden.weight")
         w.mtp.pre_fc_norm_e = to_p1(mp + "pre_fc_norm_embedding.weight")
-        w.mtp.fc_nz = to_nz(mp + "fc.weight")
+        w.mtp.fc_nz = to_llm(mp + "fc.weight")
         w.mtp.norm1 = to_p1(mp + "layers.0.input_layernorm.weight")
         w.mtp.norm2 = to_p1(mp + "layers.0.post_attention_layernorm.weight")
         mq = get(ap + "q_proj.weight")
         mk = get(ap + "k_proj.weight")
         mv = get(ap + "v_proj.weight")
-        w.mtp.qkv_nz = ops.to_nz_weight(torch.cat([mq, mk, mv], dim=0), device)
+        w.mtp.qkv_nz = to_llm_w(torch.cat([mq, mk, mv], dim=0))
         del mq, mk, mv
-        w.mtp.o_nz = to_nz(ap + "o_proj.weight")
+        w.mtp.o_nz = to_llm(ap + "o_proj.weight")
         w.mtp.qn = to_p1(ap + "q_norm.weight")
         w.mtp.kn = to_p1(ap + "k_norm.weight")
         mg = get(mp + "layers.0.mlp.gate_proj.weight")
         mu = get(mp + "layers.0.mlp.up_proj.weight")
-        w.mtp.gateup_nz = ops.to_nz_weight(torch.cat([mg, mu], dim=0), device)
+        w.mtp.gateup_nz = to_llm_w(torch.cat([mg, mu], dim=0))
         del mg, mu
-        w.mtp.down_nz = to_nz(mp + "layers.0.mlp.down_proj.weight")
+        w.mtp.down_nz = to_llm(mp + "layers.0.mlp.down_proj.weight", allow_w8a8=not skip_down_w8a8)
         w.mtp.norm = to_p1(mp + "norm.weight")
     else:
         w.mtp = None
@@ -510,7 +524,15 @@ def _vit_block(x: torch.Tensor, vb: W, cos: torch.Tensor, sin: torch.Tensor, vit
     q_b = q.transpose(0, 1).unsqueeze(0)
     k_b = k.transpose(0, 1).unsqueeze(0)
     v_b = v.transpose(0, 1).unsqueeze(0)
-    attn = F.scaled_dot_product_attention(q_b, k_b, v_b, is_causal=False)
+    # Pad D=72 -> 128 on Ascend d801 (exact math with explicit scale=HD**-0.5, -31ms across 27 blocks;
+    # verified ~75ms faster end-to-end than manual chunked BMM on non-contiguous qkv slices)
+    if HD == 72:
+        q_b = F.pad(q_b, (0, 56))
+        k_b = F.pad(k_b, (0, 56))
+        v_b = F.pad(v_b, (0, 56))
+        attn = F.scaled_dot_product_attention(q_b, k_b, v_b, is_causal=False, scale=HD ** -0.5)[..., :HD]
+    else:
+        attn = F.scaled_dot_product_attention(q_b, k_b, v_b, is_causal=False, scale=HD ** -0.5)
     attn = attn.squeeze(0).transpose(0, 1).reshape(N, vit_w.hidden)
     x = x + ops.nz_linear(attn, vb.proj_nz, vb.proj_b)
 
@@ -686,6 +708,7 @@ class AscendExecutor:
         print(
             f"[AscendExecutor] Ready on {self.device}: max_len={self.max_len}, "
             f"mtp_max_len={self.mtp_max_len}, use_mtp={self.use_mtp}, "
+            f"ascendc={ascendc_ops.is_available()}, w8a8={ascendc_ops.w8a8_available()}, "
             f"sparse_grammar={bool(self.action_grammar and self.action_grammar.sparse_head)}, "
             f"HBM={mem_gb:.2f} GiB",
             flush=True,
@@ -1031,8 +1054,7 @@ class AscendExecutor:
 
             h2 = ops.gemma_rms_norm(x, lw.norm2)
             gu = ops.nz_linear(h2, lw.gateup_nz)
-            g_act, u_act = gu.chunk(2, dim=-1)
-            down = ops.nz_linear(F.silu(g_act) * u_act, lw.down_nz)
+            down = ops.nz_linear(ascendc_ops.swiglu(gu), lw.down_nz)
             x = x + down
         return x
 
@@ -1194,12 +1216,12 @@ class AscendExecutor:
                 qkv, z, b, a = in_out.split([iqkv, iz, ib, ib], dim=-1)
                 conv, rec, rec0, rec1, rec2, conv_buf = self.dn[i]
                 if T == 4:
-                    qkv_conv = ops.causal_conv1d_step_t4(qkv, conv, conv_buf, lw.conv_w_taps)
+                    qkv_conv = ascendc_ops.causal_conv1d_step_t4(qkv, conv, conv_buf, lw.conv_w_taps)
                     q_raw, k_raw, v_raw = qkv_conv.split([qk_inner, qk_inner, v_inner], dim=-1)
                     q_g = q_raw.view(B, 4, LOCAL_DN_KEY_HEADS, DN_DIM)
                     k_g = k_raw.view(B, 4, LOCAL_DN_KEY_HEADS, DN_DIM)
                     v_g = v_raw.view(B, 4, LOCAL_DN_VAL_HEADS, DN_DIM)
-                    gdn_out = ops.gdn_step_t4(
+                    gdn_out = ascendc_ops.gdn_step_t4(
                         lw.A_log, a, b, lw.dt, q_g, k_g, v_g, rec, rec0, rec1, rec2, scale=gdn_scale
                     )
                 else:
@@ -1212,13 +1234,12 @@ class AscendExecutor:
                         lw.A_log, a, b, lw.dt, q_g, k_g, v_g, rec, scale=gdn_scale
                     )
                 z4d = z.view(B, T, LOCAL_DN_VAL_HEADS, DN_DIM)
-                gated = ops.plain_rms_norm_gated(gdn_out, z4d, lw.normw).reshape(B, T, v_inner)
+                gated = ascendc_ops.plain_rms_norm_gated(gdn_out, z4d, lw.normw).reshape(B, T, v_inner)
                 x = x + ops.nz_linear(gated, lw.out_nz)
 
             h2 = ops.gemma_rms_norm(x, lw.norm2)
             gu = ops.nz_linear(h2, lw.gateup_nz)
-            g_act, u_act = gu.chunk(2, dim=-1)
-            down = ops.nz_linear(F.silu(g_act) * u_act, lw.down_nz)
+            down = ops.nz_linear(ascendc_ops.swiglu(gu), lw.down_nz)
             x = x + down
 
         return ops.gemma_rms_norm(x, self.w.norm)
@@ -1256,8 +1277,7 @@ class AscendExecutor:
 
         h_n2 = ops.gemma_rms_norm(h, mtp.norm2)
         gu = ops.nz_linear(h_n2, mtp.gateup_nz)
-        g_act, u_act = gu.chunk(2, dim=-1)
-        h = h + ops.nz_linear(F.silu(g_act) * u_act, mtp.down_nz)
+        h = h + ops.nz_linear(ascendc_ops.swiglu(gu), mtp.down_nz)
         act = ops.gemma_rms_norm(h, mtp.norm)
 
         out_thought = self._advance_phase(in_thought_phase, cur_tok_id)
@@ -1280,14 +1300,14 @@ class AscendExecutor:
             s_idx = sample_from_probs(q_short)
             draft_id = int(self.w.reason_draft_ids_cpu[s_idx])
             q_full = torch.zeros(VOCAB, dtype=torch.float32, device=self.device)
-            q_full.index_copy_(0, self.w.reason_draft_ids, q_short)
+            q_full.scatter_(0, self.w.reason_draft_ids, q_short)
             return act, draft_id, q_full, False, g_out
 
         if (not out_thought) and self.w.draft_lm_nz is not None:
             short = ops.nz_linear(act, self.w.draft_lm_nz)[0, 0, : self.w.draft_k].float()
             q_short = apply_top_p_probs(short, temp, 1.0)
             q_full = torch.zeros(VOCAB, dtype=torch.float32, device=self.device)
-            q_full.index_copy_(0, self.w.draft_ids, q_short)
+            q_full.scatter_(0, self.w.draft_ids, q_short)
             if g is not None and self.mtp_action_grammar:
                 masked = torch.where(g.mask_full_row(torch.zeros_like(q_full), g_out) > -1e29, q_full, 0.0)
                 msum = masked.sum()

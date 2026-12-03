@@ -265,4 +265,5 @@ aclinit.json
 kernel_meta/
 kernel_meta_*/
 *.jsonl
+*.o
 

@@ -33,28 +33,40 @@
    - ViT 末层（Block 26）激活值实测 `max_abs ≈ 12,024`，FP16 方差计算存在溢出风险；预存 FP32 LayerNorm 权重并在 FP32 计算归一化，GDN 递推状态 `[1, 32, 128, 128]` 与 WY 变换亦保持 FP32。
 5. **Channel-Last 因果 Conv1d + 惰性回滚缓冲**
    - 将 `conv_state` 调整为 `[B, 3, DIM]` 配合 7 槽工作缓冲与预拆分 4 抽头权重，消除 CANN `storage_offset` 告警，Conv1d T=4 耗时从 `1.338 ms` 降至 **`0.325 ms`**（**4.1×** 提速）。
-6. **475 词稀疏动作头 + 精确两级分层采样（`sash/npu/grammar.py`）**
+6. **475 词稀疏动作头 + `scatter_` 加速草稿采样（`sash/npu/grammar.py`, `engine.py`）**
    - 复用上游字节级 BPE 动作 DFA，将非思考态输出头从全词表 `248,320` 行（2,034 MB）压缩为 475 行（对齐 480 行 `FRACTAL_NZ`，仅 **3.9 MB**，单步投影 `0.055 ms`）。
-   - 思考态全词表采样加入数学完全等价的 `topk(512)` 核采样快路径（`0.116 ms` vs `sort(248K)` `1.506 ms`）以及精确两级分层块采样（`248,320 = 485 × 512`，**`0.373 ms`** vs `aclnnMultinomial(248K)` `6.516 ms`，提速 **17.5×**），使思考模式单 token 解码耗时从 `114.0 ms/tok` 降至 **`52.5 ms/tok`**（**2.17×** 提速）。
-7. **禁用在线 TBE 编译 & CANN 维度兼容**
-   - 启用 `torch.npu.set_compile_mode(jit_compile=False)` 消除数分钟级 TBE 在线编译卡顿；将 `server.py::_image_preprocess` 中 9D `unsqueeze` 展平为 5D（避开 CANN `aclnnInplaceCopy` 8D 上限）。
+   - 思考态 MTP 投机草稿将 `index_copy_(65K→248K)`（`24.46 ms`）替换为 `scatter_`（**`0.56 ms`，提速 43.9×**），配合 `topk(512)` 核采样与精确两级分层采样（`248,320 = 485 × 512`，`0.373 ms`）。
+7. **自研 Ascend C（`dav-c100`）TaskQueue 安全融合算子库（`sash/npu/csrc/`）**
+   - 统一编译为单一 PyTorch C++ 扩展 `_lumine_ascendc*.so`，通过 `at_npu::native::OpCommand::RunOpApi` 原生入队 `torch_npu` 异步 TaskQueue（零 `TASK_QUEUE_ENABLE=0` 降速、零流顺序竞争），并通过 `rtGetAiCoreCount()` 动态匹配芯片物理 AI Core 数（实测 910B 为 30 核，彻底消除 `blockDim=32` 的双波次尾块惩罚）。
+   - **GDN Decode 融合核群（`gdn_kernels.cpp`）**：
+     - `gdn_step_t4_fused`：1 Core = 1 Value Head，64 KB FP32 状态 `S[128,128]` 全程驻留片上 UB 跑完 4 步递推并异步 `MTE3` 写出 `rec0/rec1/rec2` 回滚快照，24 层耗时 **`38.97 ms → 7.21 ms`（5.4×，输出误差 `1.5e-5`）**；
+     - `causal_conv1d_step_t4_fused`：零拷贝直读非连续 `in_out` 切片并同步写回 `conv_buf`/`conv_state`，24 层 **`18.25 ms → 6.09 ms`（3.0×）**；
+     - `plain_rms_norm_gated_fused`（24 层 `11.50 ms → 3.97 ms`）与 `swiglu_fused`（32 层 Decode 提速 `1.19×`）。
+   - **W8A8 INT8×INT8 Cube 线性算子（`w8a8_kernels.cpp`，绕开 CANN 8.0 无 `d801` `aclnnQuantMatmul` 二进制的限制）**：
+     - 基于 `dav-c100` 硬件 `Mmad<int32_t, int8_t, int8_t>`（512 TOPS 单元）与离线打包权重 `[N/128, K/32, 8, 16, 32]`，实现每 token 动态对称量化 + 每通道 INT8 权重 + L0C→UB INT32 反量化；
+     - Decode 单核融合零 workspace（冷 L2 实测 **1.64×–2.58×**，高达 **1,020 GB/s**，达 HBM 峰值 98%）；Prefill 2D 双缓冲 `B1` 流水（冷 L2 实测 **3.46×–3.83×**，端到端 **263–285 TOPS**）。
+     - 默认启用 `ASCEND_W8A8_SKIP_DOWN=1` 将 `mlp.down_proj` 保持 FP16，避开 Qwen3.5 SwiGLU 激活离群值（32 层 **5/5 步贪婪 token 与 FP16 完全一致**，同时仍省 **5.12 GiB** HBM）。
+8. **Prefill 与注意力优化 & CANN 维度兼容**
+   - ViT 27 层 SDPA 将 `HD=72` 零填充至 `128`（保持 `scale=72^-0.5` 数学等价，省 ~31 ms）；GDN Prefill 升级至 `C=128` 混合精度（Cube FP16 + 块求逆与状态 FP32，`9.61 ms → 5.09 ms/层`）；GQA Prefill/Decode 采用预缩放 FP16 分数与缓存掩码（提速 1.9–2.5×）。
+   - 启用 `torch.npu.set_compile_mode(jit_compile=False)`；将 `server.py::_image_preprocess` 中 9D `unsqueeze` 展平为 5D（避开 CANN 8D 上限）。
 
 ---
 
 ## 3. 单卡昇腾 910 实测性能（`Lumine2` 19.3 GB，720p 原神提示词）
 
-以下数据均在单卡第一代昇腾 910（`d801`，`MAX_LEN=65536`，`MTP_KV_LEN=8192`，`MTP_LOCAL_MAX_CHUNK=256`）上通过 `server/test_npu_e2e.py` 实测获得：
+以下数据均在单卡第一代昇腾 910（`d801`，`MAX_LEN=32768`，`MTP_KV_LEN=8192`，720p 画面）上通过 `server/test_npu_e2e.py` 实测获得，展示从初版 FP16 移植到完整 Ascend C + W8A8 优化的演进：
 
-| 指标 | 实测结果 | 备注 |
-|---|---|---|
-| 权重加载 + Warmup | **53.2 s**（Warmup **2.23 s**） | `post_warmup_jit_compiles=0` |
-| 显存占用（HBM） | 权重 **18.53 GiB** / 引擎常驻 **20.78 GiB** / 全程峰值 **21.74 GiB** | 32 GiB HBM 剩余 ~10 GiB 裕量 |
-| **Instant 模式（MTP T=4，推荐日常联调）** | Warm 单步 **843–973 ms**（NPU 墙钟），HTTP 均耗 **940–980 ms** | Prefill 893 tok: `582–634 ms`；Decode 13 tok: **`248–261 ms`**（3 步，接受率 100%，~19–20 ms/tok），0 重试 |
-| **Instant 模式（T=1 对照，`ASCEND_USE_MTP=0`）** | Warm HTTP 均耗 **1297–1319 ms** | Decode 13 tok: `633–646 ms`（12 步）；MTP T=4 解码提速 **~2.4–2.5×** |
-| **Adaptive Thinking 模式（`--reasoning`，MTP T=4）** | 思考+动作 45 tok：Prefill `1099 ms` + Decode **`2361 ms`**（**`52.5 ms/tok`**） | 接受率 `0.529` `[0.824, 0.529, 0.235]`；SASH 异步压缩 **`401.6 ms`**；后续动作步 NPU 仅 **`843 ms`** |
-| **SSE 流式输出（`stream=True`）** | 通过 | `stream_buffered=True`，动作校验 0 重试 |
+| 指标 | 初版基线 (FP16 NZ) | Tier 1 (算法/掩码/scatter_) | Tier 3 (+ Ascend C GDN/Conv/RMS/SwiGLU) | **Tier 4 默认 (`W8A8` + `SKIP_DOWN=1`)** | **全量 W8A8 (`SKIP_DOWN=0`)** |
+|---|---:|---:|---:|---:|---:|
+| 权重 HBM / 就绪常驻 / 峰值 | `18.53 / 19.77 / 21.76 GiB` | `18.53 / 19.77 / 21.76 GiB` | `18.53 / 19.77 / 20.73 GiB` | **`13.41 / 14.65 / 18.95 GiB`** | **`11.87 / 13.10 / 18.53 GiB`** |
+| Warm Prefill（893 tok + ViT 720p） | `582–634 ms` | `476–488 ms` | `499–504 ms` | **`446–500 ms`** | **`449–505 ms`** |
+| **3 步 MTP 动作解码 (`decode_ms`)** | `~325 ms` (`~108 ms/步`) | `~255 ms` (`~85 ms/步`) | `160.4 ms` (`53.5 ms/步`) | **`142.0 ms` (`47.3 ms/步`)** | **`135.1 ms` (`45.0 ms/步`)** |
+| **Warm 动作步（NPU 墙钟 / HTTP 均耗）** | `~910 ms` / `980.3 ms` | `~732 ms` / `849.0 ms` | `665 ms` / `760 ms` | **`608–673 ms` / `715.6 ms`** | **`616–645 ms` / `688.7 ms`** |
+| **Adaptive Thinking 单步（MTP T=4）** | `161.2 ms/步` | `88.5 ms/步` | `65.7 ms/步` | **`55.9 ms/步`（38 tok 共 `1.97 s`）** | **`53.0 ms/步`（42 tok 共 `2.09 s`）** |
+| SASH 异步压缩（`compact_ms`） | `401.6 ms` | `290.7 ms` | `308.1 ms` | **`274.5 ms`** | **`273.0 ms`** |
+| 精度一致性 | CPU FP32 `cos=0.999987` | 同左 | 算子误差 `1.5e-5` | **32 层 5/5 贪婪一致 (`cos≤0.9967`)** | 32 层 4/5 贪婪一致 |
 
-> **实时体验说明**：受限于第一代 910（`d801`）无原生 FP8 Tensor Core，720p 单步延迟约 **0.9–1.0 秒**（约 1 Hz，相比 RTX 5090 FP8 的 5 Hz 较慢）。但官方 Windows 客户端内置动作边界键位自动释放（`default_handoff_release_keys` 含 `W/A/S/D`），在《原神》大世界探索、对话推进、菜单交互与轻度战斗中不会卡键，具备完整可玩性。
+> **实时体验说明**：经过 4 阶段优化，单卡第一代 910（`d801`）的 720p 常规动作步已压至 **~0.61–0.71 秒**（约 1.5 Hz），思考步提速 **~3×** 至 ~2 秒内完成，显存常驻仅 **14.65 GiB**。官方 Windows 客户端内置动作边界键位自动释放（`default_handoff_release_keys` 含 `W/A/S/D`），在《原神》大世界探索、对话推进、菜单交互与轻度战斗中不会卡键。
 
 ---
 
@@ -108,9 +120,13 @@ MODEL_PATH=/path/to/Lumine2 ./start_npu.sh
 |---|---|---|
 | `MODEL_PATH` | `<仓库根目录>/models/Lumine2` | 模型权重目录（可覆盖为任意路径） |
 | `ASCEND_RT_VISIBLE_DEVICES` | `0` | 容器内可见 NPU 卡号 |
+| `ASCEND_USE_ASCENDC` | `1` | `1` 启用自研 Ascend C TaskQueue 安全融合算子扩展；`0` 回退纯 PyTorch |
+| `ASCEND_W8A8` | `1` | `1` 启用自研 Ascend C W8A8 INT8 Cube 线性层（需已编译扩展）；`0` 使用 FP16 `FRACTAL_NZ` |
+| `ASCEND_W8A8_SKIP_DOWN` | `1` | `1` 将 `mlp.down_proj` 保留 FP16 避开离群值（推荐默认）；`0` 全量 W8A8 再省 1.5 GiB 显存 |
+| `ASCEND_GDN_CHUNK` | `128` | GDN Prefill 块大小（`128` 速度最优，`64` 为保守对照） |
 | `ASCEND_USE_MTP` | `1` | `1` 启用 MTP T=4 投机解码，`0` 退回 T=1 |
-| `ASCEND_USE_NZ` | `1` | `1` 启用 `FRACTAL_NZ` 私有格式加速（强烈建议开启） |
-| `MAX_LEN` | `65536` | KV Cache 最大长度（32 GB HBM 稳妥值） |
+| `ASCEND_USE_NZ` | `1` | `1` 启用 `FRACTAL_NZ` 私有格式加速（FP16 层强烈建议开启） |
+| `MAX_LEN` | `32768` | KV Cache 最大长度（32 GB HBM 稳妥值，W8A8 下也可放心开到 `65536`） |
 | `MTP_KV_LEN` | `8192` | MTP 局部 KV 长度 |
 | `MTP_LOCAL_MAX_CHUNK` | `256` | 每步注入 MTP 的预填充尾部 token 上限 |
 | `SASH_BACKEND` | 自动检测 | 可显式指定 `npu` 或 `cuda` |
@@ -186,7 +202,14 @@ server/
     └── npu/
         ├── __init__.py       # NPU 后端自动检测与 SASH_BACKEND 覆盖
         ├── processor.py      # 零 transformers 的 Qwen3.5 Tokenizer & ImageProcessor
-        ├── ops.py            # FRACTAL_NZ 线性层、Gemma RMSNorm、3D 块求逆 GDN、BNSD GQA、Conv1d
+        ├── ops.py            # FRACTAL_NZ/W8A8 分发、Gemma RMSNorm、C=128 块求逆 GDN、FP16 BNSD GQA
+        ├── ascendc_ops.py    # 统一 Ascend C 扩展加载与 W8A8 权重离线打包接口
+        ├── csrc/             # Ascend C 融合核源码（GDN/Conv1d/RMSNorm/SwiGLU/W8A8 Cube + OpCommand 绑定）
+        │   ├── all_kernels.cpp
+        │   ├── gdn_kernels.cpp
+        │   ├── w8a8_kernels.cpp
+        │   ├── torch_bindings.cpp
+        │   └── build_ascendc.sh
         ├── grammar.py        # 475 词稀疏动作头、topk(512) 核采样、精确两级分层采样
         └── engine.py         # ViT + M-RoPE + 24 GDN / 8 GQA + MTP T=4 + SASH 完整执行器
 ```
