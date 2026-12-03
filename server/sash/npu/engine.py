@@ -312,8 +312,11 @@ def load_weights(
 
     use_w8a8 = ascendc_ops.w8a8_available()
     # Keep mlp.down_proj in FP16 by default: avoids SwiGLU activation outlier clipping
-    # (improves 32-layer greedy parity to 5/5 exact match, logit_cos up to 0.9967, at only +1.55 GiB HBM).
+    # (min_cos=0.987 / mean_cos=0.994 vs FP16, at only +1.55 GiB HBM).
+    # When ASCEND_W8A8_SKIP_DOWN=0, zero-calibration SmoothQuant-lite diagonal scaling
+    # (ASCEND_W8A8_SMOOTH_DOWN=1) raises down_proj W8A8 min_cos from 0.708 -> 0.978 at zero runtime cost.
     skip_down_w8a8 = os.environ.get("ASCEND_W8A8_SKIP_DOWN", "1").strip().lower() not in ("0", "false", "off", "no")
+    smooth_down_w8a8 = os.environ.get("ASCEND_W8A8_SMOOTH_DOWN", "1").strip().lower() not in ("0", "false", "off", "no")
 
     def to_llm_w(t: torch.Tensor, *, allow_w8a8: bool = True):
         if allow_w8a8 and use_w8a8 and ascendc_ops.can_quantize_w8a8(t):
@@ -346,9 +349,18 @@ def load_weights(
 
         gate_w = get(lp + "mlp.gate_proj.weight")
         up_w = get(lp + "mlp.up_proj.weight")
+        down_w = get(lp + "mlp.down_proj.weight")
+        if use_w8a8 and (not skip_down_w8a8) and smooth_down_w8a8:
+            # Exact algebraic identity: down(SiLU(gate) * up) = (down * diag(s))(SiLU(gate) * (diag(1/s) * up))
+            u_f = up_w.float()
+            d_f = down_w.float()
+            s = (u_f.abs().amax(dim=1).clamp(min=1e-5).pow(0.5) / d_f.abs().amax(dim=0).clamp(min=1e-5).pow(0.5)).clamp(0.1, 10.0)
+            up_w = u_f / s[:, None]
+            down_w = d_f * s[None, :]
+            del u_f, d_f, s
         lw.gateup_nz = to_llm_w(torch.cat([gate_w, up_w], dim=0))
-        del gate_w, up_w
-        lw.down_nz = to_llm(lp + "mlp.down_proj.weight", allow_w8a8=not skip_down_w8a8)
+        lw.down_nz = to_llm_w(down_w, allow_w8a8=not skip_down_w8a8)
+        del gate_w, up_w, down_w
 
         if i in ATTN_LAYERS:
             ap = lp + "self_attn."
@@ -419,6 +431,9 @@ def load_weights(
         w.vit.patch_b = to_dev(vp + "patch_embed.proj.bias")
         w.vit.pos_emb = to_dev(vp + "pos_embed.weight")
         w.vit.blocks = []
+        vit_hd = w.vit.hidden // w.vit.heads
+        use_vit_fa = ascendc_ops.is_available() and (vit_hd == 72)
+        w.vit.use_vit_fa = use_vit_fa
         for i in range(w.vit.depth):
             bp = vp + f"blocks.{i}."
             vb = W()
@@ -426,9 +441,36 @@ def load_weights(
             vb.n1b = get(bp + "norm1.bias").float().to(device)
             vb.n2w = get(bp + "norm2.weight").float().to(device)
             vb.n2b = get(bp + "norm2.bias").float().to(device)
-            vb.qkv_nz = to_nz(bp + "attn.qkv.weight")
-            vb.qkv_b = to_dev(bp + "attn.qkv.bias")
-            vb.proj_nz = to_nz(bp + "attn.proj.weight")
+            if use_vit_fa:
+                # Zero-pad Q/K to [x0(36), 0(12), x1(36), 0(12)] (D_qk=96) and V to [v(72), 0(8)] (D_v=80)
+                # at load time so fused Ascend C ViT RoPE + FlashAttention-2 is 100% 32B-aligned and exact.
+                H_v = w.vit.heads
+                qw_raw = get(bp + "attn.qkv.weight").view(3, H_v, 72, w.vit.hidden)
+                qb_raw = get(bp + "attn.qkv.bias").view(3, H_v, 72)
+                z12_w = torch.zeros((H_v, 12, w.vit.hidden), dtype=qw_raw.dtype)
+                z8_w = torch.zeros((H_v, 8, w.vit.hidden), dtype=qw_raw.dtype)
+                q_w = torch.cat([qw_raw[0, :, :36], z12_w, qw_raw[0, :, 36:], z12_w], dim=1).reshape(H_v * 96, w.vit.hidden)
+                k_w = torch.cat([qw_raw[1, :, :36], z12_w, qw_raw[1, :, 36:], z12_w], dim=1).reshape(H_v * 96, w.vit.hidden)
+                v_w = torch.cat([qw_raw[2], z8_w], dim=1).reshape(H_v * 80, w.vit.hidden)
+                vb.qkv_nz = ops.to_nz_weight(torch.cat([q_w, k_w, v_w], dim=0), device)
+                del qw_raw, z12_w, z8_w, q_w, k_w, v_w
+
+                z12_b = torch.zeros((H_v, 12), dtype=qb_raw.dtype)
+                z8_b = torch.zeros((H_v, 8), dtype=qb_raw.dtype)
+                q_b = torch.cat([qb_raw[0, :, :36], z12_b, qb_raw[0, :, 36:], z12_b], dim=1).reshape(H_v * 96)
+                k_b = torch.cat([qb_raw[1, :, :36], z12_b, qb_raw[1, :, 36:], z12_b], dim=1).reshape(H_v * 96)
+                v_b = torch.cat([qb_raw[2], z8_b], dim=1).reshape(H_v * 80)
+                vb.qkv_b = torch.cat([q_b, k_b, v_b], dim=0).to(DTYPE).to(device)
+                del qb_raw, z12_b, z8_b, q_b, k_b, v_b
+
+                pw_raw = get(bp + "attn.proj.weight").view(w.vit.hidden, H_v, 72)
+                pw_pad = torch.cat([pw_raw, torch.zeros((w.vit.hidden, H_v, 8), dtype=pw_raw.dtype)], dim=2).reshape(w.vit.hidden, H_v * 80)
+                vb.proj_nz = ops.to_nz_weight(pw_pad, device)
+                del pw_raw, pw_pad
+            else:
+                vb.qkv_nz = to_nz(bp + "attn.qkv.weight")
+                vb.qkv_b = to_dev(bp + "attn.qkv.bias")
+                vb.proj_nz = to_nz(bp + "attn.proj.weight")
             vb.proj_b = to_dev(bp + "attn.proj.bias")
             vb.fc1_nz = to_nz(bp + "mlp.linear_fc1.weight")
             vb.fc1_b = to_dev(bp + "mlp.linear_fc1.bias")
@@ -497,8 +539,12 @@ def _vit_rope(H: int, W_grid: int, vit_w: W) -> tuple[torch.Tensor, torch.Tensor
     fh = torch.outer(hpos.float(), inv)
     fw = torch.outer(wpos.float(), inv)
     freqs = torch.cat([fh, fw], dim=-1)
-    freqs = torch.cat([freqs, freqs], dim=-1)
-    val = (freqs.cos().to(DTYPE).contiguous(), freqs.sin().to(DTYPE).contiguous())
+    freqs2 = torch.cat([freqs, freqs], dim=-1)
+    cos_full = freqs2.cos().to(DTYPE).contiguous()
+    sin_full = freqs2.sin().to(DTYPE).contiguous()
+    cos48 = F.pad(freqs.cos().to(DTYPE), (0, 12)).contiguous() if hdim == 72 else None
+    sin48 = F.pad(freqs.sin().to(DTYPE), (0, 12)).contiguous() if hdim == 72 else None
+    val = (cos_full, sin_full, cos48, sin48)
     return _vit_cache_put(_vit_rope_cache, key, val)
 
 
@@ -510,34 +556,45 @@ def _vit_apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> to
     return x * c + x_rot * s
 
 
-def _vit_block(x: torch.Tensor, vb: W, cos: torch.Tensor, sin: torch.Tensor, vit_w: W) -> torch.Tensor:
+def _vit_block(
+    x: torch.Tensor,
+    vb: W,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    vit_w: W,
+    cos48: torch.Tensor | None = None,
+    sin48: torch.Tensor | None = None,
+) -> torch.Tensor:
     N = x.shape[0]
     H = vit_w.heads
     HD = vit_w.hidden // H
 
-    h = F.layer_norm(x.float(), [vit_w.hidden], vb.n1w, vb.n1b, eps=1e-6).to(DTYPE)
-    qkv = ops.nz_linear(h, vb.qkv_nz, vb.qkv_b).view(N, 3, H, HD)
-    q, k, v = qkv[:, 0], qkv[:, 1], qkv[:, 2]
-    q = _vit_apply_rope(q, cos, sin)
-    k = _vit_apply_rope(k, cos, sin)
-
-    q_b = q.transpose(0, 1).unsqueeze(0)
-    k_b = k.transpose(0, 1).unsqueeze(0)
-    v_b = v.transpose(0, 1).unsqueeze(0)
-    # Pad D=72 -> 128 on Ascend d801 (exact math with explicit scale=HD**-0.5, -31ms across 27 blocks;
-    # verified ~75ms faster end-to-end than manual chunked BMM on non-contiguous qkv slices)
-    if HD == 72:
-        q_b = F.pad(q_b, (0, 56))
-        k_b = F.pad(k_b, (0, 56))
-        v_b = F.pad(v_b, (0, 56))
-        attn = F.scaled_dot_product_attention(q_b, k_b, v_b, is_causal=False, scale=HD ** -0.5)[..., :HD]
+    h = ascendc_ops.vit_fp32_layernorm(x, vb.n1w, vb.n1b, eps=1e-6)
+    if getattr(vit_w, "use_vit_fa", False) and cos48 is not None and sin48 is not None:
+        qkv = ops.nz_linear(h, vb.qkv_nz, vb.qkv_b)
+        attn = ascendc_ops.vit_flash_attn(qkv, cos48, sin48, H, scale=HD ** -0.5)
+        x = x + ops.nz_linear(attn, vb.proj_nz, vb.proj_b)
     else:
-        attn = F.scaled_dot_product_attention(q_b, k_b, v_b, is_causal=False, scale=HD ** -0.5)
-    attn = attn.squeeze(0).transpose(0, 1).reshape(N, vit_w.hidden)
-    x = x + ops.nz_linear(attn, vb.proj_nz, vb.proj_b)
+        qkv = ops.nz_linear(h, vb.qkv_nz, vb.qkv_b).view(N, 3, H, HD)
+        q, k, v = qkv[:, 0], qkv[:, 1], qkv[:, 2]
+        q = _vit_apply_rope(q, cos, sin)
+        k = _vit_apply_rope(k, cos, sin)
 
-    h2 = F.layer_norm(x.float(), [vit_w.hidden], vb.n2w, vb.n2b, eps=1e-6).to(DTYPE)
-    fc1 = F.gelu(ops.nz_linear(h2, vb.fc1_nz, vb.fc1_b), approximate="tanh")
+        q_b = q.transpose(0, 1).unsqueeze(0)
+        k_b = k.transpose(0, 1).unsqueeze(0)
+        v_b = v.transpose(0, 1).unsqueeze(0)
+        if HD == 72:
+            q_b = F.pad(q_b, (0, 56))
+            k_b = F.pad(k_b, (0, 56))
+            v_b = F.pad(v_b, (0, 56))
+            attn = F.scaled_dot_product_attention(q_b, k_b, v_b, is_causal=False, scale=HD ** -0.5)[..., :HD]
+        else:
+            attn = F.scaled_dot_product_attention(q_b, k_b, v_b, is_causal=False, scale=HD ** -0.5)
+        attn = attn.squeeze(0).transpose(0, 1).reshape(N, vit_w.hidden)
+        x = x + ops.nz_linear(attn, vb.proj_nz, vb.proj_b)
+
+    h2 = ascendc_ops.vit_fp32_layernorm(x, vb.n2w, vb.n2b, eps=1e-6)
+    fc1 = ascendc_ops.vit_gelu_tanh(ops.nz_linear(h2, vb.fc1_nz, vb.fc1_b))
     x = x + ops.nz_linear(fc1, vb.fc2_nz, vb.fc2_b)
     return x
 
@@ -559,17 +616,20 @@ def vit_forward(pixel_values: torch.Tensor, grid_thw: torch.Tensor, vit_w: W) ->
         pos = _vit_pos_embed(H, W_grid, vit_w)
         xi = (xi.reshape(T, H * W_grid, vit_w.hidden) + pos.unsqueeze(0)).reshape(n, vit_w.hidden)
 
-        cos, sin = _vit_rope(H, W_grid, vit_w)
+        cos, sin, cos48, sin48 = _vit_rope(H, W_grid, vit_w)
         if T > 1:
             cos = cos.repeat(T, 1)
             sin = sin.repeat(T, 1)
+            if cos48 is not None:
+                cos48 = cos48.repeat(T, 1)
+                sin48 = sin48.repeat(T, 1)
 
         for vb in vit_w.blocks:
-            xi = _vit_block(xi, vb, cos, sin, vit_w)
+            xi = _vit_block(xi, vb, cos, sin, vit_w, cos48=cos48, sin48=sin48)
 
-        xi = F.layer_norm(xi.float(), [vit_w.hidden], vit_w.mn_w, vit_w.mn_b, eps=1e-6).to(DTYPE)
+        xi = ascendc_ops.vit_fp32_layernorm(xi, vit_w.mn_w, vit_w.mn_b, eps=1e-6)
         xi = xi.view(T * (H // M) * (W_grid // M), M * M * vit_w.hidden)
-        xi = F.gelu(ops.nz_linear(xi, vit_w.mfc1_nz, vit_w.mfc1_b), approximate="tanh")
+        xi = ascendc_ops.vit_gelu_tanh(ops.nz_linear(xi, vit_w.mfc1_nz, vit_w.mfc1_b))
         xi = ops.nz_linear(xi, vit_w.mfc2_nz, vit_w.mfc2_b)
         outputs.append(xi)
         offset += n
@@ -1027,11 +1087,19 @@ class AscendExecutor:
             h = ops.gemma_rms_norm(x, lw.norm1)
             if i in ATTN_LAYERS:
                 qkv = ops.nz_linear(h, lw.qkv_nz)
-                q, k, v, gate = ops.qk_norm_rope(
-                    qkv, lw.qn, lw.kn, rope_cos, rope_sin,
+                fused = ascendc_ops.gqa_qk_norm_rope_kvwrite(
+                    qkv, lw.qn, lw.kn, rope_cos, rope_sin, self.kc[i], self.vc[i], kv_start,
                     q_heads=LOCAL_Q_HEADS, kv_heads=LOCAL_KV_HEADS, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
                 )
-                attn_out = ops.gqa_prefill_attn(q, k, v, self.kc[i], self.vc[i], kv_start)
+                if fused is not None:
+                    q, gate = fused
+                    attn_out = ops.gqa_prefill_attn(q, None, None, self.kc[i], self.vc[i], kv_start)
+                else:
+                    q, k, v, gate = ops.qk_norm_rope(
+                        qkv, lw.qn, lw.kn, rope_cos, rope_sin,
+                        q_heads=LOCAL_Q_HEADS, kv_heads=LOCAL_KV_HEADS, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
+                    )
+                    attn_out = ops.gqa_prefill_attn(q, k, v, self.kc[i], self.vc[i], kv_start)
                 gated = attn_out.reshape(B, T, -1) * torch.sigmoid(gate)
                 x = x + ops.nz_linear(gated, lw.o_nz)
             else:
@@ -1203,11 +1271,19 @@ class AscendExecutor:
             h = ops.gemma_rms_norm(x, lw.norm1)
             if i in ATTN_LAYERS:
                 qkv = ops.nz_linear(h, lw.qkv_nz)
-                q, k, v, gate = ops.qk_norm_rope(
-                    qkv, lw.qn, lw.kn, cos, sin,
+                fused = ascendc_ops.gqa_qk_norm_rope_kvwrite(
+                    qkv, lw.qn, lw.kn, cos, sin, self.kc[i], self.vc[i], kv_seq,
                     q_heads=LOCAL_Q_HEADS, kv_heads=LOCAL_KV_HEADS, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
                 )
-                attn_out = ops.gqa_decode_attn(q, k, v, self.kc[i], self.vc[i], kv_seq)
+                if fused is not None:
+                    q, gate = fused
+                    attn_out = ops.gqa_decode_attn(q, None, None, self.kc[i], self.vc[i], kv_seq)
+                else:
+                    q, k, v, gate = ops.qk_norm_rope(
+                        qkv, lw.qn, lw.kn, cos, sin,
+                        q_heads=LOCAL_Q_HEADS, kv_heads=LOCAL_KV_HEADS, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
+                    )
+                    attn_out = ops.gqa_decode_attn(q, k, v, self.kc[i], self.vc[i], kv_seq)
                 gated = attn_out.reshape(B, T, -1) * torch.sigmoid(gate)
                 x = x + ops.nz_linear(gated, lw.o_nz)
             else:
@@ -1264,12 +1340,20 @@ class AscendExecutor:
 
         cos, sin = self._rope_at(rope_pos, 1)
         qkv = ops.nz_linear(h_n1, mtp.qkv_nz)
-        q, k, v, gate = ops.qk_norm_rope(
-            qkv, mtp.qn, mtp.kn, cos, sin,
+        seq = min(self._mtp_seq_cpu, self.mtp_max_len - 1)
+        fused = ascendc_ops.gqa_qk_norm_rope_kvwrite(
+            qkv, mtp.qn, mtp.kn, cos, sin, self.mtp_kc, self.mtp_vc, seq,
             q_heads=LOCAL_Q_HEADS, kv_heads=LOCAL_KV_HEADS, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
         )
-        seq = min(self._mtp_seq_cpu, self.mtp_max_len - 1)
-        attn_out = ops.gqa_decode_attn(q, k, v, self.mtp_kc, self.mtp_vc, seq)
+        if fused is not None:
+            q, gate = fused
+            attn_out = ops.gqa_decode_attn(q, None, None, self.mtp_kc, self.mtp_vc, seq)
+        else:
+            q, k, v, gate = ops.qk_norm_rope(
+                qkv, mtp.qn, mtp.kn, cos, sin,
+                q_heads=LOCAL_Q_HEADS, kv_heads=LOCAL_KV_HEADS, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
+            )
+            attn_out = ops.gqa_decode_attn(q, k, v, self.mtp_kc, self.mtp_vc, seq)
         self._set_mtp_seq(seq + 1)
 
         gated = attn_out.reshape(1, 1, -1) * torch.sigmoid(gate)

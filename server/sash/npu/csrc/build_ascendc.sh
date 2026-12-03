@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build Lumine2-Ascend unified Ascend C fused kernel extension for Ascend 910 (dav-c100, CANN 8.0.0).
-# Compiles gdn_kernels.cpp + w8a8_kernels.cpp + torch_bindings.cpp into a single TaskQueue-safe
-# PyTorch C++ extension (_lumine_ascendc*.so) using bisheng --cce-fatobj-link.
+# Compiles all Ascend C device kernels (all_kernels.cpp unity TU: GDN decode/prefill,
+# W8A8 INT8 Cube GEMM, ViT FlashAttention-2, GQA Prefill/Decode FlashAttention, fused small ops)
+# + torch_bindings.cpp into a single TaskQueue-safe PyTorch C++ extension (_lumine_ascendc*.so).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

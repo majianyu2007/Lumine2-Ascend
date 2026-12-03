@@ -50,6 +50,12 @@ _ext_error: Optional[str] = None
 
 # Reusable per-device workspace for W8A8 prefill activation quantization (zero per-call alloc)
 _W8A8_WS_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+# Reusable per-device workspace for ViT FlashAttention-2 (Q_zz, K_blk, V_blk)
+_VIT_FA_WS_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+# Reusable per-device workspace for GQA Split-KV FlashDecoding (part_o, part_m, part_l)
+_GQA_DEC_WS_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+# Reusable per-device workspace for GDN Prefill chunked Ascend C kernels
+_GDN_PRE_WS_CACHE: dict[tuple[int, int, int, int], tuple[torch.Tensor, ...]] = {}
 
 
 def _find_ext_path() -> Optional[Path]:
@@ -416,7 +422,7 @@ def plain_rms_norm_gated(
 
 
 def swiglu(gu: torch.Tensor) -> torch.Tensor:
-    """Fused Ascend C SwiGLU: silu(gu[..., :H]) * gu[..., H:] for FP16 decode."""
+    """Fused Ascend C SwiGLU: silu(gu[..., :H]) * gu[..., H:] for FP16 decode & prefill."""
     ext = _get_ext()
     if (
         ext is not None
@@ -427,11 +433,386 @@ def swiglu(gu: torch.Tensor) -> torch.Tensor:
     ):
         H = gu.shape[-1] // 2
         M = gu.numel() // (2 * H)
-        if 0 < M <= 16 and H > 0:
+        if M > 0 and H > 0:
             gu_c = gu if (gu.is_contiguous() and _is_aligned(gu)) else gu.contiguous()
             out = torch.empty((*gu.shape[:-1], H), dtype=torch.float16, device=gu.device)
-            ext.swiglu(gu_c, out, M, H)
+            if M <= 16:
+                ext.swiglu(gu_c, out, M, H)
+            else:
+                ext.swiglu_wide(gu_c, out, M, H)
             return out
 
     g, u = gu.chunk(2, dim=-1)
     return F.silu(g) * u
+
+
+# ── ViT FlashAttention-2 (dav-c100 FP16 Cube, D_qk=96, D_v=80) ──────────────
+
+def _get_vit_fa_workspace(
+    device: torch.device, N: int, H: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    dev_idx = device.index if device.index is not None else 0
+    num_m1 = (N + 15) // 16
+    num_kv_blks = (N + 127) // 128
+    need_q = H * num_m1 * 16 * 96
+    need_k = H * num_kv_blks * 128 * 96
+    need_v = H * num_kv_blks * 128 * 80
+    hit = _VIT_FA_WS_CACHE.get(dev_idx)
+    if (
+        hit is None
+        or hit[0].numel() < need_q
+        or hit[1].numel() < need_k
+        or hit[2].numel() < need_v
+    ):
+        ws_q = torch.empty((need_q,), dtype=torch.float16, device=device)
+        ws_k = torch.empty((need_k,), dtype=torch.float16, device=device)
+        ws_v = torch.empty((need_v,), dtype=torch.float16, device=device)
+        hit = (ws_q, ws_k, ws_v)
+        _VIT_FA_WS_CACHE[dev_idx] = hit
+    return hit
+
+
+def vit_flash_attn(
+    qkv_pad: torch.Tensor,
+    cos48: torch.Tensor,
+    sin48: torch.Tensor,
+    H: int,
+    scale: float = 72 ** -0.5,
+) -> torch.Tensor:
+    """Fused Ascend C ViT 2D RoPE + FlashAttention-2 on dav-c100.
+
+    qkv_pad : [N, H * 272] FP16 (Q: H*96, K: H*96, V: H*80)
+    cos48   : [N, 48] FP16 ([cos(0..35), 0(12)])
+    sin48   : [N, 48] FP16 ([sin(0..35), 0(12)])
+    Returns : [N, H * 80] FP16 (ready directly for padded attn.proj)
+    """
+    ext = _get_ext()
+    assert ext is not None, "Ascend C extension required for vit_flash_attn"
+    N = int(qkv_pad.shape[0])
+    qkv_c = qkv_pad if (qkv_pad.is_contiguous() and _is_aligned(qkv_pad)) else qkv_pad.contiguous()
+    cos_c = cos48 if (cos48.is_contiguous() and _is_aligned(cos48)) else cos48.contiguous()
+    sin_c = sin48 if (sin48.is_contiguous() and _is_aligned(sin48)) else sin48.contiguous()
+    ws_q, ws_k, ws_v = _get_vit_fa_workspace(qkv_c.device, N, H)
+    out = torch.empty((N, H * 80), dtype=torch.float16, device=qkv_c.device)
+    ext.vit_flash_attn(qkv_c, cos_c, sin_c, ws_q, ws_k, ws_v, out, N, H, float(scale))
+    return out
+
+
+# ── GQA FlashAttention (Prefill + Split-KV FlashDecoding, D=256) ────────────
+
+def _get_gqa_dec_workspace(
+    device: torch.device,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    dev_idx = device.index if device.index is not None else 0
+    hit = _GQA_DEC_WS_CACHE.get(dev_idx)
+    if hit is None:
+        part_o = torch.empty((4, 7, 16, 256), dtype=torch.float32, device=device)
+        part_m = torch.empty((4, 7, 16), dtype=torch.float32, device=device)
+        part_l = torch.empty((4, 7, 16), dtype=torch.float32, device=device)
+        hit = (part_o, part_m, part_l)
+        _GQA_DEC_WS_CACHE[dev_idx] = hit
+    return hit
+
+
+def gqa_flash_decode(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    kv_seq: int,
+) -> Optional[torch.Tensor]:
+    """Split-KV FlashDecoding for Q [1, T, 16, 256] (T <= 4) on BNSD KV cache [1, 4, MAX_LEN, 256]."""
+    ext = _get_ext()
+    if (
+        ext is None
+        or q.device.type != "npu"
+        or q.dtype != torch.float16
+        or q.ndim != 4
+        or q.shape[0] != 1
+        or not (1 <= q.shape[1] <= 4)
+        or q.shape[2] != 16
+        or q.shape[3] != 256
+        or k_cache.shape[1] != 4
+        or k_cache.shape[3] != 256
+        or not k_cache.is_contiguous()
+        or not v_cache.is_contiguous()
+    ):
+        return None
+    T = int(q.shape[1])
+    max_len = int(k_cache.shape[2])
+    q_c = q if (q.is_contiguous() and _is_aligned(q)) else q.contiguous()
+    ws_o, ws_m, ws_l = _get_gqa_dec_workspace(q_c.device)
+    out = torch.empty((1, T, 16, 256), dtype=torch.float16, device=q_c.device)
+    ext.gqa_flash_decode(q_c, k_cache, v_cache, ws_o, ws_m, ws_l, out, T, int(kv_seq), max_len, 256 ** -0.5)
+    return out
+
+
+def gqa_flash_prefill(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    kv_start: int,
+) -> Optional[torch.Tensor]:
+    """Causal GQA FlashAttention-2 for Q [1, T, 16, 256] on BNSD KV cache [1, 4, MAX_LEN, 256]."""
+    ext = _get_ext()
+    if (
+        ext is None
+        or q.device.type != "npu"
+        or q.dtype != torch.float16
+        or q.ndim != 4
+        or q.shape[0] != 1
+        or q.shape[1] < 1
+        or q.shape[2] != 16
+        or q.shape[3] != 256
+        or k_cache.shape[1] != 4
+        or k_cache.shape[3] != 256
+        or not k_cache.is_contiguous()
+        or not v_cache.is_contiguous()
+    ):
+        return None
+    T = int(q.shape[1])
+    max_len = int(k_cache.shape[2])
+    q_c = q if (q.is_contiguous() and _is_aligned(q)) else q.contiguous()
+    out = torch.empty((1, T, 16, 256), dtype=torch.float16, device=q_c.device)
+    ext.gqa_flash_prefill(q_c, k_cache, v_cache, out, T, int(kv_start), max_len, 256 ** -0.5)
+    return out
+
+
+# ── GDN Prefill Fused Chunked WY Recurrence (dav-c100) ───────────────────────
+
+def _prepare_t_2d(t: torch.Tensor, T: int, width: int) -> tuple[torch.Tensor, int]:
+    t2 = t.squeeze(0) if t.ndim == 3 else t
+    if (
+        t2.ndim == 2
+        and t2.shape == (T, width)
+        and t2.stride(1) == 1
+        and _is_aligned(t2, t2.stride(0))
+    ):
+        return t2, int(t2.stride(0))
+    tc = t2.contiguous()
+    return tc, int(tc.stride(0))
+
+
+def _prepare_t_3d(t: torch.Tensor, T: int, heads: int, dim: int) -> tuple[torch.Tensor, int]:
+    t3 = t.squeeze(0) if t.ndim == 4 else t
+    if (
+        t3.ndim == 3
+        and t3.shape == (T, heads, dim)
+        and t3.stride(2) == 1
+        and t3.stride(1) == dim
+        and _is_aligned(t3, t3.stride(0))
+    ):
+        return t3, int(t3.stride(0))
+    tc = t3.contiguous()
+    return tc, int(tc.stride(0))
+
+
+def _get_gdn_prefill_workspace(
+    device: torch.device, HV: int, nc: int, C: int
+) -> tuple[torch.Tensor, ...]:
+    dev_idx = device.index if device.index is not None else 0
+    key = (dev_idx, HV, nc, C)
+    hit = _GDN_PRE_WS_CACHE.get(key)
+    if hit is None:
+        if len(_GDN_PRE_WS_CACHE) >= 8:
+            _GDN_PRE_WS_CACHE.clear()
+        M = HV * nc
+        qc16 = torch.empty((M, C, 128), dtype=torch.float16, device=device)
+        kc16 = torch.empty((M, C, 128), dtype=torch.float16, device=device)
+        vb16 = torch.empty((M, C, 128), dtype=torch.float16, device=device)
+        kbg16 = torch.empty((M, C, 128), dtype=torch.float16, device=device)
+        qge16 = torch.empty((M, C, 128), dtype=torch.float16, device=device)
+        kdec16 = torch.empty((M, C, 128), dtype=torch.float16, device=device)
+        gc = torch.empty((M, C), dtype=torch.float32, device=device)
+        bc = torch.empty((M, C), dtype=torch.float32, device=device)
+        gend_exp = torch.empty((M, 8), dtype=torch.float32, device=device)
+        t16 = torch.empty((M, C, C), dtype=torch.float16, device=device)
+        qk_attn = torch.empty((M, C, C), dtype=torch.float16, device=device)
+        hit = (qc16, kc16, vb16, kbg16, qge16, kdec16, gc, bc, gend_exp, t16, qk_attn)
+        _GDN_PRE_WS_CACHE[key] = hit
+    return hit
+
+
+def gdn_prefill_chunked(
+    A_log: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    dt_bias: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    state: torch.Tensor,
+    scale: float = 128 ** -0.5,
+    chunk_size: int = 128,
+) -> Optional[torch.Tensor]:
+    """Fused Ascend C chunked WY-representation Gated DeltaNet prefill on dav-c100."""
+    ext = _get_ext()
+    if (
+        ext is None
+        or v.device.type != "npu"
+        or v.ndim != 4
+        or v.shape[0] != 1
+        or v.shape[3] != 128
+        or q.shape[3] != 128
+        or k.shape[3] != 128
+        or v.dtype != torch.float16
+        or q.dtype != torch.float16
+        or k.dtype != torch.float16
+        or a.dtype != torch.float16
+        or b.dtype != torch.float16
+        or A_log.dtype != torch.float16
+        or dt_bias.dtype != torch.float16
+        or state.dtype != torch.float32
+        or not state.is_contiguous()
+    ):
+        return None
+    T = int(v.shape[1])
+    HV = int(v.shape[2])
+    H = int(q.shape[2])
+    if T <= 8 or HV not in (16, 32, 64) or H <= 0 or (HV % H != 0):
+        return None
+
+    C = min(int(chunk_size), 128)
+    while C > 16 and T <= (C // 2):
+        C //= 2
+    if C not in (16, 32, 64, 128):
+        return None
+    nc = (T + C - 1) // C
+
+    A_log_c = A_log if (A_log.is_contiguous() and _is_aligned(A_log)) else A_log.contiguous()
+    dt_bias_c = dt_bias if (dt_bias.is_contiguous() and _is_aligned(dt_bias)) else dt_bias.contiguous()
+    a_t, a_stride = _prepare_t_2d(a, T, HV)
+    b_t, b_stride = _prepare_t_2d(b, T, HV)
+    q_t, q_stride = _prepare_t_3d(q, T, H, 128)
+    k_t, k_stride = _prepare_t_3d(k, T, H, 128)
+    v_t, v_stride = _prepare_t_3d(v, T, HV, 128)
+
+    qc16, kc16, vb16, kbg16, qge16, kdec16, gc, bc, gend_exp, t16, qk_attn = (
+        _get_gdn_prefill_workspace(v.device, HV, nc, C)
+    )
+
+    # Stage 1: Fused preprocess + L2 norm + GVA expand + cumsum + zero-pad + chunk scaling
+    ext.gdn_prefill_preproc(
+        A_log_c, dt_bias_c, a_t, b_t, q_t, k_t, v_t,
+        qc16, kc16, vb16, kbg16, qge16, kdec16, gc, bc, gend_exp,
+        T, H, HV, C, nc, a_stride, b_stride, q_stride, k_stride, v_stride, float(scale),
+    )
+
+    # Stage 2: Batched FP16 Cube Gram matrices + Fused decay mask & exact FP32 (I+A)^{-1}
+    kk = torch.bmm(kc16, kc16.transpose(1, 2))
+    qk = torch.bmm(qc16, kc16.transpose(1, 2))
+    ext.gdn_build_a_inv(kk, qk, gc, bc, t16, qk_attn, HV * nc, C)
+
+    # Stage 3: Batched FP16 Cube WY projections u = T @ v_b, w = T @ k_bg
+    u = torch.bmm(t16, vb16)
+    w = torch.bmm(t16, kbg16)
+
+    # Stage 4: Fused multi-chunk WY recurrence with resident FP32 state S in UB
+    out = torch.empty((1, T, HV, 128), dtype=torch.float16, device=v.device)
+    ext.gdn_prefill_wy_loop(u, w, qge16, qk_attn, kdec16, gend_exp, state, out, T, HV, C, nc)
+    return out
+
+
+# ── Fused GQA QK-Norm + Partial M-RoPE + Direct BNSD KV Cache Write ──────────
+
+def gqa_qk_norm_rope_kvwrite(
+    qkv: torch.Tensor,
+    qn_p1: torch.Tensor,
+    kn_p1: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    kv_start: int,
+    *,
+    q_heads: int = 16,
+    kv_heads: int = 4,
+    head_dim: int = 256,
+    rot_dims: int = 64,
+    eps: float = 1e-6,
+) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+    """Fuse QKV split + Gemma RMSNorm + partial M-RoPE + BNSD KV cache write.
+
+    Returns (q [1, T, 16, 256], gate [1, T, 4096]) or None if shape is unsupported.
+    """
+    ext = _get_ext()
+    if (
+        ext is None
+        or qkv.device.type != "npu"
+        or qkv.dtype != torch.float16
+        or qkv.ndim != 3
+        or qkv.shape[0] != 1
+        or q_heads != 16
+        or kv_heads != 4
+        or head_dim != 256
+        or rot_dims != 64
+        or qkv.shape[2] != 10240
+        or not k_cache.is_contiguous()
+        or not v_cache.is_contiguous()
+    ):
+        return None
+    T = int(qkv.shape[1])
+    if T <= 0:
+        return None
+    max_len = int(k_cache.shape[2])
+    qkv_c = qkv if (qkv.is_contiguous() and _is_aligned(qkv)) else qkv.contiguous()
+    qn_c = qn_p1 if (qn_p1.is_contiguous() and _is_aligned(qn_p1)) else qn_p1.contiguous()
+    kn_c = kn_p1 if (kn_p1.is_contiguous() and _is_aligned(kn_p1)) else kn_p1.contiguous()
+    cos2 = cos.reshape(T, 64)
+    sin2 = sin.reshape(T, 64)
+    cos_c = cos2 if (cos2.is_contiguous() and _is_aligned(cos2)) else cos2.contiguous()
+    sin_c = sin2 if (sin2.is_contiguous() and _is_aligned(sin2)) else sin2.contiguous()
+
+    q_out = torch.empty((1, T, 16, 256), dtype=torch.float16, device=qkv_c.device)
+    gate_out = torch.empty((1, T, 4096), dtype=torch.float16, device=qkv_c.device)
+    ext.gqa_qk_norm_rope_kvwrite(
+        qkv_c, qn_c, kn_c, cos_c, sin_c, q_out, gate_out, k_cache, v_cache,
+        T, int(kv_start), max_len, float(eps),
+    )
+    return q_out, gate_out
+
+
+# ── ViT Fused GELU (tanh) & FP32 LayerNorm ──────────────────────────────────
+
+def vit_gelu_tanh(x: torch.Tensor) -> torch.Tensor:
+    """Fused Ascend C tanh-approximation GELU for FP16 ViT MLP tensors."""
+    ext = _get_ext()
+    if (
+        ext is not None
+        and x.device.type == "npu"
+        and x.dtype == torch.float16
+        and x.numel() > 0
+        and (x.numel() % 16 == 0)
+    ):
+        x_c = x if (x.is_contiguous() and _is_aligned(x)) else x.contiguous()
+        out = torch.empty_like(x_c)
+        ext.vit_gelu_tanh(x_c, out, x_c.numel())
+        return out
+    return F.gelu(x, approximate="tanh")
+
+
+def vit_fp32_layernorm(
+    x: torch.Tensor,
+    w_fp32: torch.Tensor,
+    b_fp32: torch.Tensor,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Fused Ascend C FP16 -> FP32 LayerNorm -> FP16 (zero intermediate FP32 HBM tensor)."""
+    ext = _get_ext()
+    if (
+        ext is not None
+        and x.device.type == "npu"
+        and x.dtype == torch.float16
+        and w_fp32.dtype == torch.float32
+        and b_fp32.dtype == torch.float32
+        and x.ndim == 2
+        and x.shape[0] > 0
+        and (x.shape[1] % 64 == 0)
+        and (x.shape[1] <= 1536)
+    ):
+        x_c = x if (x.is_contiguous() and _is_aligned(x)) else x.contiguous()
+        w_c = w_fp32 if (w_fp32.is_contiguous() and _is_aligned(w_fp32)) else w_fp32.contiguous()
+        b_c = b_fp32 if (b_fp32.is_contiguous() and _is_aligned(b_fp32)) else b_fp32.contiguous()
+        out = torch.empty_like(x_c)
+        ext.vit_fp32_layernorm(x_c, w_c, b_c, out, int(x_c.shape[0]), int(x_c.shape[1]), float(eps))
+        return out
+    return F.layer_norm(x.float(), [x.shape[-1]], w_fp32, b_fp32, eps=eps).to(x.dtype)

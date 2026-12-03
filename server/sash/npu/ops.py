@@ -346,6 +346,12 @@ def gdn_prefill_chunked(
     if T <= 8:
         return gdn_prefill_sequential(A_log, a, b, dt_bias, q, k, v, state, scale=scale)
 
+    ac_out = ascendc_ops.gdn_prefill_chunked(
+        A_log, a, b, dt_bias, q, k, v, state, scale=scale, chunk_size=chunk_size
+    )
+    if ac_out is not None:
+        return ac_out
+
     qf, kf, g, beta = _gdn_preprocess_fp32(q, k, a, b, A_log, dt_bias, scale)
     vf = v.float()
     K = kf.shape[-1]
@@ -463,30 +469,28 @@ def gdn_step_t4(
 
 def gqa_prefill_attn(
     q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
+    k: torch.Tensor | None,
+    v: torch.Tensor | None,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
     kv_start: int,
     *,
     q_chunk: int = 256,
 ) -> torch.Tensor:
-    """Write K/V into BNSD cache [1, KV_H, MAX_LEN, D] and run causal GQA prefill.
+    """Write K/V (if supplied) into BNSD cache [1, KV_H, MAX_LEN, D] and run causal GQA prefill.
 
-    q: [1, T, Q_H, D], k/v: [1, T, KV_H, D]
-    Uses FP16 pre-scaled scores with tail-only triangular masking (q/k are already
-    QK-RMSNorm'd so scores stay well within FP16 range, verified 4.6e-5 diff vs FP32,
-    ~1.9x faster and 2x less HBM than FP32 chunked scores).
+    q: [1, T, Q_H, D], k/v: [1, T, KV_H, D] or None if already written by fused qk_norm_rope_kvwrite.
     Returns: [1, T, Q_H, D] FP16
     """
     B, T, Q_H, D = q.shape
-    KV_H = k.shape[2]
+    KV_H = int(k_cache.shape[1])
     G = Q_H // KV_H
     scale = D ** -0.5
 
-    # Store K/V into cache [1, KV_H, MAX_LEN, D]
-    k_cache[:, :, kv_start : kv_start + T, :].copy_(k.transpose(1, 2))
-    v_cache[:, :, kv_start : kv_start + T, :].copy_(v.transpose(1, 2))
+    # Store K/V into cache [1, KV_H, MAX_LEN, D] unless already written by fused Ascend C kernel
+    if k is not None and v is not None:
+        k_cache[:, :, kv_start : kv_start + T, :].copy_(k.transpose(1, 2))
+        v_cache[:, :, kv_start : kv_start + T, :].copy_(v.transpose(1, 2))
 
     # Fast path when kv_start == 0 and T <= 2048: use F.sdpa (proven 0.9ms on d801)
     if kv_start == 0 and T <= 2048:
@@ -495,6 +499,11 @@ def gqa_prefill_attn(
         v_exp = v_cache[:, :, :T, :].repeat_interleave(G, dim=1)
         out = F.scaled_dot_product_attention(q_bnsd, k_exp, v_exp, is_causal=True, scale=scale)
         return out.transpose(1, 2).contiguous()
+
+    # Ascend C causal GQA FlashAttention-2 fast path (dav-c100)
+    ac_out = ascendc_ops.gqa_flash_prefill(q, k_cache, v_cache, kv_start)
+    if ac_out is not None:
+        return ac_out
 
     # Incremental prefill: FP16 pre-scaled grouped Cube matmul + tail-only causal mask
     outs = []
@@ -520,25 +529,31 @@ def gqa_prefill_attn(
 
 def gqa_decode_attn(
     q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
+    k: torch.Tensor | None,
+    v: torch.Tensor | None,
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
     kv_seq: int,
 ) -> torch.Tensor:
-    """Write T (1 or 4) tokens into BNSD cache at kv_seq and run causal GQA decode.
+    """Write T (1 or 4) tokens into BNSD cache (if supplied) at kv_seq and run causal GQA decode.
 
-    q: [1, T, Q_H, D], k/v: [1, T, KV_H, D]
-    Returns: [1, T, Q_H, D] FP16 (2.5x faster with FP16 scores + cached tri mask).
+    q: [1, T, Q_H, D], k/v: [1, T, KV_H, D] or None if already written by fused qk_norm_rope_kvwrite.
+    Returns: [1, T, Q_H, D] FP16.
     """
     B, T, Q_H, D = q.shape
-    KV_H = k.shape[2]
+    KV_H = int(k_cache.shape[1])
     G = Q_H // KV_H
     scale = D ** -0.5
 
     kv_end = kv_seq + T
-    k_cache[:, :, kv_seq:kv_end, :].copy_(k.transpose(1, 2))
-    v_cache[:, :, kv_seq:kv_end, :].copy_(v.transpose(1, 2))
+    if k is not None and v is not None:
+        k_cache[:, :, kv_seq:kv_end, :].copy_(k.transpose(1, 2))
+        v_cache[:, :, kv_seq:kv_end, :].copy_(v.transpose(1, 2))
+
+    # Ascend C Split-KV FlashDecoding fast path (dav-c100, ~5.2x faster at kv=20K)
+    ac_out = ascendc_ops.gqa_flash_decode(q, k_cache, v_cache, kv_seq)
+    if ac_out is not None:
+        return ac_out
 
     # [1, T, KV_H, G, D] -> [KV_H, G*T, D]
     qg = (q * scale).view(1, T, KV_H, G, D).permute(0, 2, 3, 1, 4).reshape(KV_H, G * T, D)
