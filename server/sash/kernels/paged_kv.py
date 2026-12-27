@@ -238,6 +238,214 @@ def merge_split_kv(o_split, lse, T, nc, out=None):
 
 
 # ---------------------------------------------------------------------------
+# Paged FP8 split-KV prefill (SM89 Ada & no-CuTeDSL fallback)
+# ---------------------------------------------------------------------------
+@triton.jit(do_not_specialize=["Lq", "Lk", "s0", "nsplit", "so_c", "so_t", "sl_c", "sl_t"])
+def _prefill_attn_split_kernel_fp8_paged(
+    Q, KC, VC, O_PART, LSE_PART,
+    sq_t, sq_h, sq_d,
+    sk_pg, sk_h, sk_t,
+    sv_pg, sv_h, sv_t,
+    so_c, so_t, so_h, so_d,
+    sl_c, sl_t, sl_h,
+    sm_scale, Lq, Lk, s0, nsplit,
+    G: tl.constexpr,
+    D: tl.constexpr,
+    PAGE: tl.constexpr,
+    BLOCK_QT: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    USE_FP8_DOT: tl.constexpr = True,
+):
+    """GQA-packed paged-FP8 causal prefill using native SM89+ FP8 Tensor Cores,
+    or in-register BF16 dequantization when ``USE_FP8_DOT=False`` (e.g. RDNA3).
+
+    Packs BLOCK_QT query tokens x G query heads into M = BLOCK_QT * G rows so
+    all G query heads share a single FP8 page load for K and V. Uses a runtime
+    ``nsplit`` to avoid post-warmup Triton JIT specializations across context
+    lengths while saturating SMs/CUs up to 128K.
+    """
+    pid_m = tl.program_id(0)
+    pid_kh = tl.program_id(1)
+    pid_s = tl.program_id(2)
+
+    M: tl.constexpr = BLOCK_QT * G
+    offs_m = tl.arange(0, M)
+    qt_rel = offs_m // G
+    g_rel = offs_m % G
+    qt_pos = pid_m * BLOCK_QT + qt_rel
+    h_pos = pid_kh * G + g_rel
+    m_mask = qt_pos < Lq
+
+    offs_d = tl.arange(0, D)
+    q_ptrs = (
+        Q + qt_pos[:, None].to(tl.int64) * sq_t
+        + h_pos[:, None].to(tl.int64) * sq_h
+        + offs_d[None, :].to(tl.int64) * sq_d
+    )
+    if USE_FP8_DOT:
+        q_raw = tl.load(q_ptrs, mask=m_mask[:, None], other=0.0).to(tl.float32)
+        q_mat = tl.clamp(q_raw, -448.0, 448.0).to(tl.float8e4nv)
+    else:
+        q_mat = tl.load(q_ptrs, mask=m_mask[:, None], other=0.0).to(tl.bfloat16)
+
+    hi = tl.minimum(s0 + (pid_m + 1) * BLOCK_QT, Lk)
+    num_blocks = tl.cdiv(hi, BLOCK_N)
+    blocks_per_split = tl.cdiv(num_blocks, nsplit)
+    b_start = pid_s * blocks_per_split
+    b_end = tl.minimum(b_start + blocks_per_split, num_blocks)
+
+    o_ptrs = (
+        O_PART + pid_s.to(tl.int64) * so_c
+        + qt_pos[:, None].to(tl.int64) * so_t
+        + h_pos[:, None].to(tl.int64) * so_h
+        + offs_d[None, :].to(tl.int64) * so_d
+    )
+    lse_ptrs = (
+        LSE_PART + pid_s.to(tl.int64) * sl_c
+        + qt_pos.to(tl.int64) * sl_t
+        + h_pos.to(tl.int64) * sl_h
+    )
+
+    if b_start >= b_end:
+        tl.store(o_ptrs, tl.zeros([M, D], dtype=O_PART.type.element_ty), mask=m_mask[:, None])
+        tl.store(lse_ptrs, tl.full([M], float("-inf"), tl.float32), mask=m_mask)
+        return
+
+    offs_n = tl.arange(0, BLOCK_N)
+    kc_head = KC + pid_kh.to(tl.int64) * sk_h
+    vc_head = VC + pid_kh.to(tl.int64) * sv_h
+
+    m_i = tl.full([M], float("-inf"), tl.float32)
+    l_i = tl.zeros([M], tl.float32)
+    acc = tl.zeros([M, D], tl.float32)
+    qk_scale = sm_scale * 1.4426950408889634
+    q_causal_pos = s0 + qt_pos
+
+    for blk in range(b_start, b_end):
+        start_n = blk * BLOCK_N
+        pg = start_n // PAGE
+        in_pg = start_n % PAGE
+        n_pos = start_n + offs_n
+        n_mask = n_pos < Lk
+        k_ptrs = (
+            kc_head + pg.to(tl.int64) * sk_pg
+            + (in_pg + offs_n)[:, None].to(tl.int64) * sk_t
+            + offs_d[None, :]
+        )
+        k_tile = tl.load(k_ptrs, mask=n_mask[:, None], other=0.0)
+        if not USE_FP8_DOT:
+            k_tile = k_tile.to(tl.bfloat16)
+        qk = tl.dot(q_mat, tl.trans(k_tile)) * qk_scale
+        visible = (n_pos[None, :] <= q_causal_pos[:, None]) & n_mask[None, :]
+        qk = tl.where(visible, qk, float("-inf"))
+        m_ij = tl.maximum(m_i, tl.max(qk, 1))
+        m_safe = tl.where(m_ij == float("-inf"), 0.0, m_ij)
+        p = tl.where(visible, tl.math.exp2(qk - m_safe[:, None]), 0.0)
+        alpha = tl.where(m_ij == float("-inf"), 1.0, tl.math.exp2(m_i - m_safe))
+        l_i = l_i * alpha + tl.sum(p, 1)
+        acc = acc * alpha[:, None]
+        v_ptrs = (
+            vc_head + pg.to(tl.int64) * sv_pg
+            + (in_pg + offs_n)[:, None].to(tl.int64) * sv_t
+            + offs_d[None, :]
+        )
+        v_tile = tl.load(v_ptrs, mask=n_mask[:, None], other=0.0)
+        if USE_FP8_DOT:
+            acc = tl.dot((p * 448.0).to(tl.float8e4nv), v_tile, acc)
+        else:
+            acc = tl.dot(p.to(tl.bfloat16), v_tile.to(tl.bfloat16), acc)
+        m_i = m_ij
+
+    l_safe = tl.where(l_i > 0.0, l_i, 1.0)
+    if USE_FP8_DOT:
+        out_val = acc / (l_safe[:, None] * 448.0)
+    else:
+        out_val = acc / l_safe[:, None]
+    lse_val = tl.where(l_i > 0.0, m_i + tl.math.log2(l_safe), float("-inf"))
+    tl.store(o_ptrs, out_val.to(O_PART.type.element_ty), mask=m_mask[:, None])
+    tl.store(lse_ptrs, lse_val, mask=m_mask)
+
+
+def fused_prefill_attn_fp8_paged(
+    q: torch.Tensor,
+    kpool: torch.Tensor,
+    vpool: torch.Tensor,
+    kv_len: int,
+    sm_scale: float,
+    nsplit: int | None = None,
+    use_fp8_dot: bool = True,
+) -> torch.Tensor:
+    """Direct paged-FP8 causal prefill without gathering/dequantizing KV to BF16.
+
+    q: (1, Lq, H, D) BF16/FP16; kpool/vpool: (num_pages, KH, PAGE, D) float8_e4m3fn.
+    """
+    _, Lq, H, D = q.shape
+    KH, PAGE = kpool.shape[1], kpool.shape[2]
+    assert H % KH == 0, f"H={H} must be a multiple of KH={KH}"
+    G = H // KH
+    is_rocm = getattr(torch.version, "hip", None) is not None
+    if (not use_fp8_dot) or is_rocm:
+        # BF16 dots use 2x tile bytes; keep tiles & pipeline depth within RDNA3's 64 KB LDS.
+        block_qt = max(1, 32 // G)
+        while block_qt * G < 16:
+            block_qt *= 2
+        block_n = min(32, PAGE)
+        num_warps = 4
+        num_stages = 1
+    else:
+        block_qt = max(1, 64 // G)
+        while block_qt * G < 16:
+            block_qt *= 2
+        block_n = min(128, PAGE)
+        num_warps = 8
+        num_stages = 2
+    if nsplit is None:
+        if kv_len <= 2048:
+            nsplit = 1
+        elif kv_len <= 16384:
+            nsplit = 2
+        elif kv_len <= 24576:
+            nsplit = 4
+        else:
+            nsplit = 8
+
+    q_s = q[0]
+    grid = (triton.cdiv(Lq, block_qt), KH, nsplit)
+    if nsplit == 1:
+        out = torch.empty((1, Lq, H, D), dtype=q.dtype, device=q.device)
+        lse = torch.empty((1, Lq, H), dtype=torch.float32, device=q.device)
+        _prefill_attn_split_kernel_fp8_paged[grid](
+            q_s, kpool, vpool, out, lse,
+            q_s.stride(0), q_s.stride(1), q_s.stride(2),
+            kpool.stride(0), kpool.stride(1), kpool.stride(2),
+            vpool.stride(0), vpool.stride(1), vpool.stride(2),
+            0, out.stride(1), out.stride(2), out.stride(3),
+            0, lse.stride(1), lse.stride(2),
+            sm_scale, Lq, kv_len, kv_len - Lq, 1,
+            G=G, D=D, PAGE=PAGE, BLOCK_QT=block_qt, BLOCK_N=block_n,
+            USE_FP8_DOT=use_fp8_dot,
+            num_warps=num_warps, num_stages=num_stages,
+        )
+        return out
+
+    o_part = torch.empty((Lq, nsplit, H, D), dtype=q.dtype, device=q.device)
+    lse_part = torch.empty((Lq, nsplit, H), dtype=torch.float32, device=q.device)
+    _prefill_attn_split_kernel_fp8_paged[grid](
+        q_s, kpool, vpool, o_part, lse_part,
+        q_s.stride(0), q_s.stride(1), q_s.stride(2),
+        kpool.stride(0), kpool.stride(1), kpool.stride(2),
+        vpool.stride(0), vpool.stride(1), vpool.stride(2),
+        o_part.stride(1), o_part.stride(0), o_part.stride(2), o_part.stride(3),
+        lse_part.stride(1), lse_part.stride(0), lse_part.stride(2),
+        sm_scale, Lq, kv_len, kv_len - Lq, nsplit,
+        G=G, D=D, PAGE=PAGE, BLOCK_QT=block_qt, BLOCK_N=block_n,
+        USE_FP8_DOT=use_fp8_dot,
+        num_warps=num_warps, num_stages=num_stages,
+    )
+    return merge_split_kv(o_part.view(Lq * nsplit, H, D), lse_part.view(Lq * nsplit, H), Lq, nsplit)
+
+
+# ---------------------------------------------------------------------------
 # Eviction (paged shift + bf16 RoPE spin-back) -- host-side, not graph-captured
 # ---------------------------------------------------------------------------
 @triton.jit

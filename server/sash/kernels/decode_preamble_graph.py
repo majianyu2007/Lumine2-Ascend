@@ -248,7 +248,7 @@ def install(ex):
     # Startup only: capturing over an active session would discard recurrent state.
     assert ex.kv_seq.item() == 0 and not hasattr(ex, "spec_preamble_graph")
     from sash.engine import (
-        _draft_sample, _mtp_forward, decode_trunk_forward,
+        _draft_sample, _embed, _mtp_forward, decode_trunk_forward,
         MTP_PHASE_AWARE, _target_head,
     )
     import torch.nn.functional as F
@@ -257,6 +257,8 @@ def install(ex):
     from sash.diagnostics import spec_diag
 
     use_unified = is_unified_decode_graph_enabled(ex.tok.device)
+    if getattr(ex, "tp_ctx", None) is not None and not use_unified:
+        raise RuntimeError("TP_SIZE=2 requires UNIFIED_DECODE_GRAPH=1")
     if use_unified:
         # Validate contiguous underlying storage layout of conv & rec snapshots once at startup.
         for d in ex.dn.values():
@@ -290,7 +292,7 @@ def install(ex):
         ex.tok[:, 1:2].copy_(ex.spec_d0)
         ex.tok[:, 2:3].copy_(d1)
         ex.tok[:, 3:4].copy_(d2)
-        x = F.embedding(ex.tok, ex.w.embed)
+        x = _embed(ex.w, ex.tok)
         hidden = decode_trunk_forward(x, ex.w, ex, ex.cos, ex.sin)
         logits = _target_head(hidden, ex)
         ex.hidden.copy_(hidden)

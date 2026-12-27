@@ -147,7 +147,7 @@ if [[ "$GPU_ARCH" == 90 ]]; then
     "$PYTHON" -m pip install --no-build-isolation \
         'git+https://github.com/Dao-AILab/flash-attention.git@v2.8.3#subdirectory=hopper'
 elif [[ "$GPU_ARCH" != 120 ]]; then
-    fail "Automatic setup targets SM120 / SM90; detected SM$GPU_ARCH. See docs/INSTALL.md."
+    fail "Automatic setup targets SM120 / SM90; detected SM$GPU_ARCH. With several GPUs, select the inference GPU first: export CUDA_VISIBLE_DEVICES=GPU-<uuid> (nvidia-smi --query-gpu=name,uuid --format=csv). See docs/INSTALL.md."
 fi
 
 # 4/4 · 验证并保存 / Verify and save

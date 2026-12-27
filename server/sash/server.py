@@ -66,16 +66,12 @@ from sash.special_tokens import (
 import numpy as np
 import torch
 from PIL import Image
-try:
-    from torchvision.io import decode_jpeg as _tv_decode_jpeg
-except Exception:
-    _tv_decode_jpeg = None
 from sash import ENGINE
 from sash.npu import is_npu_backend as _is_npu_backend
 
 _USE_NPU = _is_npu_backend()
 if _USE_NPU:
-    from sash.npu.processor import Qwen35Processor as AutoProcessor, SizeDict, smart_resize as _smart_resize
+    from sash.npu.processor import Qwen35Processor as AutoProcessor
     from sash.npu import engine
     from sash.npu.engine import GraphExecutor, Req, MODEL_PATH, DEVICE, DTYPE, _gumbel_argmax
 
@@ -115,13 +111,17 @@ if _USE_NPU:
     triton_jit_guard = _NoopJitGuard()
 else:
     from transformers import AutoProcessor
-    from transformers.image_processing_utils_fast import SizeDict
-    from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize as _smart_resize
 
     from sash import engine
     from sash.engine import GraphExecutor, Req, MODEL_PATH, DEVICE, DTYPE, _gumbel_argmax
     from sash.kernels import triton_jit_guard
     triton_jit_guard.install_hooks()
+
+from sash.vision_preprocess import (
+    HAS_TORCHVISION_JPEG,
+    decode_and_resize_cpu,
+    preprocess_image,
+)
 
 try:
     from fastapi import FastAPI, HTTPException, Request
@@ -138,7 +138,7 @@ class _JsonlHandler(logging.Handler):
     """Appends one JSON object per log record to a file."""
     def __init__(self, path: str):
         super().__init__()
-        self._f = open(path, "a", buffering=1)   # line-buffered
+        self._f = open(path, "a", buffering=1, encoding="utf-8")   # line-buffered
 
     def emit(self, record: logging.LogRecord):
         try:
@@ -224,7 +224,8 @@ def _event_summary(e: dict) -> str:
     if ev == "error":
         return f"{e['exc_type']}: {e['msg']}"
     if ev == "startup":
-        return f"model={e['model_path']}  max_len={e['max_len']}  device={e['device']}"
+        return (f"model={e['model_path']}  max_len={e['max_len']}  device={e['device']}  "
+                f"gpu={e.get('gpu', 'unknown')}")
     if ev == "async_context_compact":
         return f"turn={e['turn']}  compact_ms={e['compact_ms']}  kv={e['kv_after']}"
     return str(e)
@@ -237,18 +238,53 @@ def _event_summary(e: dict) -> str:
 # import it freely.
 _weights = None
 _executor: GraphExecutor | None = None
+_gpu_info: dict = {}
 _processor = None
 _ip = None                     # the checkpoint's image processor
 _ps = _ms = _tps = 0           # patch, merge and temporal patch sizes
 _ev: list = []                 # pre-allocated CUDA timing events, reused every request
 
 
+def _describe_gpu(device: torch.device) -> dict:
+    """Read the serving rank's device identity once at startup."""
+    if _USE_NPU:
+        idx = 0 if device.index is None else int(device.index)
+        try:
+            name = torch.npu.get_device_name(idx)
+        except Exception:
+            name = getattr(getattr(_executor, "arch", None), "arch_name", "Ascend910")
+        return {
+            "gpu": name,
+            "gpu_uuid": None,
+            "gpu_device_index": idx,
+            "gpu_pci_address": None,
+        }
+    props = torch.cuda.get_device_properties(device.index)
+    raw_uuid = getattr(props, "uuid", None)
+    gpu_uuid = str(raw_uuid) if raw_uuid is not None else ""
+    if gpu_uuid and torch.version.hip is None:
+        gpu_uuid = "GPU-" + gpu_uuid.removeprefix("GPU-")
+    pci_address = None
+    domain, bus, slot = (getattr(props, field, None)
+                         for field in ("pci_domain_id", "pci_bus_id", "pci_device_id"))
+    if all(part is not None for part in (domain, bus, slot)):
+        pci_address = f"{domain:04x}:{bus:02x}:{slot:02x}"
+    return {
+        "gpu": props.name,
+        "gpu_uuid": gpu_uuid or None,
+        "gpu_device_index": device.index,
+        "gpu_pci_address": pci_address,
+    }
+
+
 def init_engine() -> None:
     """Load weights, build the CUDA-graph executor and warm it up (TP rank 0)."""
-    global _weights, _executor, _processor, _ip, _ps, _ms, _tps, _ev
+    global _weights, _executor, _gpu_info, _processor, _ip, _ps, _ms, _tps, _ev
     print(f"Loading weights from {MODEL_PATH} ...", flush=True)
     _weights = engine.load_weights(MODEL_PATH)
     _executor = GraphExecutor(_weights)
+    _dev_for_info = torch.device(DEVICE) if _USE_NPU else _executor.kv_seq.device
+    _gpu_info = _describe_gpu(_dev_for_info)
     _processor = AutoProcessor.from_pretrained(MODEL_PATH)
     _ip = _processor.image_processor
     _ps, _ms, _tps = _ip.patch_size, _ip.merge_size, _ip.temporal_patch_size
@@ -618,29 +654,15 @@ def _predecode_user_image_cpu(user_msg: dict) -> dict | None:
         if cur_image is None:
             return None
         raw, is_jpeg = cur_image
-        if is_jpeg and _tv_decode_jpeg is not None:
-            t_raw = _tv_decode_jpeg(torch.frombuffer(bytearray(raw), dtype=torch.uint8))
-            t = t_raw.unsqueeze(0) if t_raw.shape[0] == 3 else None
-        else:
-            t = None
-        if t is None:
-            pil = Image.open(io.BytesIO(raw)).convert("RGB")
-            t = torch.from_numpy(np.asarray(pil)).permute(2, 0, 1).unsqueeze(0)
-        h, w = t.shape[-2:]
-        rh, rw = _smart_resize(
-            h, w, factor=_ps * _ms,
-            min_pixels=_ip.size["shortest_edge"],
-            max_pixels=_ip.size["longest_edge"],
-        )
-        t_cpu = _ip.resize(image=t, size=SizeDict(height=rh, width=rw), resample=_ip.resample)
+        t_cpu, rh, rw, image_wh = decode_and_resize_cpu(raw, is_jpeg, _ip)
         return {
             "source_content": user_msg.get("content"),
             "raw": raw,
             "is_jpeg": is_jpeg,
-            "image_wh": (int(w), int(h)),
+            "image_wh": image_wh,
             "t_cpu": t_cpu,
-            "rh": int(rh),
-            "rw": int(rw),
+            "rh": rh,
+            "rw": rw,
         }
     except Exception:
         return None
@@ -670,34 +692,11 @@ def _image_preprocess(raw: bytes, is_jpeg: bool) -> tuple[torch.Tensor, torch.Te
     decode, and the shortcut was then costing accuracy for ~8 ms.
     """
     pre = getattr(_predecoded_tls, "entry", None)
+    predecoded = None
     if pre is not None and pre["is_jpeg"] == is_jpeg and (pre["raw"] is raw or pre["raw"] == raw):
         _predecoded_tls.entry = None
-        t, rh, rw = pre["t_cpu"], pre["rh"], pre["rw"]
-    else:
-        if is_jpeg and _tv_decode_jpeg is not None:
-            t = _tv_decode_jpeg(torch.frombuffer(bytearray(raw), dtype=torch.uint8)).unsqueeze(0)
-        else:
-            pil = Image.open(io.BytesIO(raw)).convert("RGB")
-            t   = torch.from_numpy(np.asarray(pil)).permute(2, 0, 1).unsqueeze(0)   # [1,C,H,W] u8
-        h, w   = t.shape[-2:]
-        rh, rw = _smart_resize(h, w, factor=_ps * _ms,
-                               min_pixels=_ip.size["shortest_edge"],
-                               max_pixels=_ip.size["longest_edge"])
-        t = _ip.resize(image=t, size=SizeDict(height=rh, width=rw), resample=_ip.resample)
-
-    t = t.to(DEVICE, non_blocking=True)
-    t = _ip.rescale_and_normalize(t, _ip.do_rescale, _ip.rescale_factor,
-                                  _ip.do_normalize, _ip.image_mean, _ip.image_std)
-    bs, ch = t.shape[:2]
-    nH, nW = rh // _ps, rw // _ps
-    p = (t.reshape(bs, ch, nH // _ms, _ms, _ps, nW // _ms, _ms, _ps)
-          .permute(0, 2, 5, 3, 6, 1, 4, 7)
-          .reshape(bs * nH * nW, ch, 1, _ps, _ps))
-    pv = (p.expand(-1, -1, _tps, -1, -1)
-           .reshape(bs, nH * nW, ch * _tps * _ps * _ps)[0]
-           .to(dtype=DTYPE))
-    thw = torch.tensor([[1, nH, nW]], dtype=torch.long)   # kept on CPU, as before
-    return pv, thw, nH, nW
+        predecoded = (pre["t_cpu"], pre["rh"], pre["rw"])
+    return preprocess_image(raw, is_jpeg, _ip, DEVICE, DTYPE, predecoded=predecoded)
 
 
 def _tokenise_rendered(text: str, images: list[tuple[bytes, bool]]) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
@@ -2429,6 +2428,7 @@ async def health():
             "arch_name": getattr(getattr(_executor, "arch", None), "arch_name", "unknown"),
             "tp_size": int(getattr(_executor, "tp_size", 1)),
             "tp_rank": int(getattr(_executor, "tp_rank", 0)),
+            **_gpu_info,
             "tp2_nv12_p2p": bool(getattr(_executor, "tp_ctx", None) is not None),
             "kv_backend": getattr(getattr(_executor, "kv_backend", None), "kind", "paged_fp8"),
             "decode_nsplit": getattr(getattr(_executor, "arch", None), "decode_nsplit", getattr(engine, "FUSED_DECODE_NSPLIT", 32)),
@@ -2442,7 +2442,7 @@ async def health():
             "sm90_unified_decode_graph": bool(getattr(_executor, "_use_unified_step_graph", False)),
             "sm90_fused_fp8_decode": bool(getattr(getattr(_executor, "arch", None), "fused_fp8_decode", False)),
             **_jit_health,
-            "jpeg_decoder": "torchvision" if _tv_decode_jpeg is not None else "PIL",
+            "jpeg_decoder": "torchvision" if HAS_TORCHVISION_JPEG else "PIL",
             "mtp_local_prefill": mtp_local_prefill,
             "mtp_local_max_tokens": mtp_local_max_tokens,
             "phase_adaptive_draft": phase_adaptive_draft,
@@ -2606,6 +2606,7 @@ def main():
         "arch_name": getattr(getattr(_executor, "arch", None), "arch_name", "unknown"),
         "tp_size": int(getattr(_executor, "tp_size", 1)),
         "tp_rank": int(getattr(_executor, "tp_rank", 0)),
+        **_gpu_info,
         "tp2_nv12_p2p": bool(getattr(_executor, "tp_ctx", None) is not None),
         "kv_backend": getattr(getattr(_executor, "kv_backend", None), "kind", "paged_fp8"),
         "decode_nsplit": getattr(getattr(_executor, "arch", None), "decode_nsplit", engine.FUSED_DECODE_NSPLIT),

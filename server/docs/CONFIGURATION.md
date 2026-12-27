@@ -510,9 +510,9 @@ KV cache precision, attention backends and architecture-specific kernel switches
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">ATTENTION_<wbr>BACKEND</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">str</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">fa2</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fa3</code> | <code style="white-space: normal; overflow-wrap: anywhere;">portable</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Prefill attention: fa3 (Hopper) or fa2. Default: fa3 on SM90, fa2 elsewhere.</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Prefill attention: fa3 (Hopper), fa2, or portable (PyTorch SDPA /<wbr> Triton). Default: portable on ROCm, fa3 on SM90, fa2 elsewhere (portable if flash-attn is absent).</td>
     </tr>
   </tbody>
 </table>
@@ -566,10 +566,28 @@ KV cache precision, attention backends and architecture-specific kernel switches
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">FP8 ViT blocks. Default: on for SM90. <em>(advanced)</em></td>
     </tr>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SM89_<wbr>FP16_<wbr>ACCUM</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Ada SM89 (opt-in): staged FP8-&gt;FP16-accumulate Triton GEMM (m16n8k32.f16 -&gt; FP32 every K=64) for prefill and ViT. Quantizes trunk/<wbr>ViT weights to max 28.0 (also read by decode, which affects decode precision). Recommended only on consumer GeForce RTX 40-series with Triton 3.7.x (~1.4-1.7x faster prefill GEMMs); leave 0 on L4 or Triton 3.8+ to use the default native CUTLASS rowwise BF16 fast-accum path. <em>(advanced)</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">SM89_<wbr>ROWWISE_<wbr>FAST_<wbr>ACCUM</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Ada SM89: use PyTorch native rowwise BF16 FP8 _<wbr>scaled_<wbr>mm with use_<wbr>fast_<wbr>accum=True (CUTLASS 2.x) when SM89_<wbr>FP16_<wbr>ACCUM=0. Set 0 to fall back to the tensor-wise FP32 + epilogue path. <em>(advanced)</em></td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">GDN_<wbr>PREFILL_<wbr>GVA</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Grouped-value GDN prefill preprocessing. <em>(advanced)</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">PINNED_<wbr>EMBED_<wbr>OFFLOAD</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Keep embed_<wbr>tokens in zero-copy pinned host RAM (via cudaHostGetDevicePointer) to save ~2 GB VRAM; CUDA-graph compatible. <em>(advanced)</em></td>
     </tr>
   </tbody>
 </table>
@@ -634,8 +652,14 @@ GPU count, supported pairs and two-GPU execution options. TP_RANK is set by the 
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">TP2_<wbr>P2P_<wbr>STRICT_<wbr>FENCE</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Use system-scope fences in the P2P all-reduce. <em>(advanced)</em></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">—</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Use system-scope fences in the TP2 all-reduce. Default: on for shm, off for p2p. <em>(advanced)</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">TP2_<wbr>TRANSPORT</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code> | <code style="white-space: normal; overflow-wrap: anywhere;">p2p</code> | <code style="white-space: normal; overflow-wrap: anywhere;">shm</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">auto</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">TP2 collective transport: auto (NVLink/<wbr>CUDA P2P when supported, else zero-copy mapped host SHM), p2p, or shm. <em>(advanced)</em></td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">TP_<wbr>RANK</code></td>

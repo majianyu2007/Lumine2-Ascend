@@ -14,9 +14,12 @@ from sash.kernels.phase_temperature import temperature_from_env, top_p_from_env,
 from sash.kernels.speculative_rng import begin_request as begin_sampling_request
 from sash.kernels.mtp_temperature import temperatures_from_env as mtp_temperatures_from_env, scale_proposal
 from pathlib import Path
-from safetensors.torch import load_file
+from safetensors import safe_open
 from fla.ops.gated_delta_rule import chunk_gated_delta_rule
-from causal_conv1d import causal_conv1d_fn
+try:
+    from causal_conv1d import causal_conv1d_fn
+except ImportError:  # no causal-conv1d build for this platform: use fused Triton fallback
+    from sash.kernels.causal_conv1d_triton import causal_conv1d_fn
 from sash.kernels.arch_profile import get_arch_profile
 from sash.kernels.attention_backend import (
     ATTENTION_BACKEND,  # reported by the server's /health
@@ -50,6 +53,7 @@ from sash.kernels.decode_gemm_bk import (
     splitk_add_rms_norm_fp8,
 )
 from sash.kernels.kv_backend import make_kv_backend
+from sash.kernels.pinned_embed import PinnedBF16Embedding, embed_lookup_pinned_bf16
 from sash.kernels.tp2_p2p import (
     get_tp_ctx,
     get_tp_rank,
@@ -58,6 +62,7 @@ from sash.kernels.tp2_p2p import (
     shard_vit_qkv,
     vit_fc1_slice,
 )
+from sash.kernels.sm89_fp8_gemm import SM89_F16ACC_WEIGHT_MAX, sm89_fp8_gemm
 from sash.kernels.vit_fp8 import vit_blocks_forward_fp8
 
 MODEL_PATH = config.get_str("MODEL_PATH") or ""
@@ -75,7 +80,8 @@ DTYPE  = torch.bfloat16
 # ── geometry (derived from model config) ──────────────────────────────────────
 def _load_geometry(model_path):
     import json
-    cfg  = json.load(open(Path(model_path) / "config.json"))
+    with open(Path(model_path) / "config.json", encoding="utf-8") as _f:
+        cfg = json.load(_f)
     lm   = cfg.get("text_config", cfg)
     rope = lm.get("rope_parameters", {})
 
@@ -183,13 +189,44 @@ VIT_THETA        = 10000.0  # vision RoPE theta (same across model sizes)
 
 # ── FP8 quant ─────────────────────────────────────────────────────────────────
 _FP8MAX = float(torch.finfo(torch.float8_e4m3fn).max)  # 448.0
+_FP8_QUANT_CHUNK_THRESHOLD = 64_000_000
+_FP8_QUANT_CHUNK_ELEMS = 32_000_000
+_ARCH_PROFILE = get_arch_profile(DEVICE)
+_USE_FAST_ACCUM = _ARCH_PROFILE.use_fast_accum
+_SUPPORTS_FP8_MM = _ARCH_PROFILE.supports_fp8_mm
+_USE_SM89_FP16_ACCUM = _ARCH_PROFILE.sm89_fp16_accum
+_W_FP8MAX = SM89_F16ACC_WEIGHT_MAX if _USE_SM89_FP16_ACCUM else _FP8MAX
 
-def fp8_quant_w(w):
+
+def fp8_quant_w(w, fp8_max: float | None = None):
     from sash.kernels.decode_dequant import require_finite_weights
+    limit = _W_FP8MAX if fp8_max is None else float(fp8_max)
+    if w.ndim >= 2 and w.numel() > _FP8_QUANT_CHUNK_THRESHOLD:
+        # Chunk huge weights (e.g. lm_head [248320, 4096] = 1B elems / 4 GB fp32)
+        # to cap peak VRAM and avoid ROCm reduction hangs on >2 GB tensors.
+        rows = w.shape[0]
+        row_elems = max(1, w.numel() // rows)
+        chunk = max(1, _FP8_QUANT_CHUNK_ELEMS // row_elems)
+        amax = torch.zeros((), dtype=torch.float32, device=w.device)
+        for i in range(0, rows, chunk):
+            c = w[i : i + chunk]
+            require_finite_weights(c)
+            amax = torch.maximum(amax, c.float().abs().max())
+        amax = amax.clamp(min=1e-12)
+        scale_w = limit / amax
+        w_fp8 = torch.empty(w.shape, dtype=torch.float8_e4m3fn, device=w.device)
+        for i in range(0, rows, chunk):
+            w_fp8[i : i + chunk] = (
+                (w[i : i + chunk].float() * scale_w)
+                .clamp(-limit, limit)
+                .to(torch.float8_e4m3fn)
+            )
+        scale_s = (1.0 / scale_w).to(torch.float32).view(1, 1).expand(1, rows).contiguous()
+        return w_fp8, scale_s
     require_finite_weights(w)
     amax    = w.float().abs().max().clamp(min=1e-12)
-    scale_w = _FP8MAX / amax
-    w_fp8   = (w.float() * scale_w).clamp(-_FP8MAX, _FP8MAX).to(torch.float8_e4m3fn)
+    scale_w = limit / amax
+    w_fp8   = (w.float() * scale_w).clamp(-limit, limit).to(torch.float8_e4m3fn)
     scale_s = (1.0 / scale_w).to(torch.float32).view(1, 1).expand(1, w.shape[0]).contiguous()
     return w_fp8, scale_s
 
@@ -202,30 +239,73 @@ def fp8_quant_act(x):
 def fp8_quant_w_tensor(w):
     """Per-tensor weight quant — scalar scale for tensor-wise _scaled_mm."""
     amax    = w.float().abs().max().clamp(min=1e-12)
-    w_fp8   = (w.float() * (_FP8MAX / amax)).clamp(-_FP8MAX, _FP8MAX).to(torch.float8_e4m3fn)
-    scale_s = (amax / _FP8MAX).to(torch.float32).view(1)
+    w_fp8   = (w.float() * (_W_FP8MAX / amax)).clamp(-_W_FP8MAX, _W_FP8MAX).to(torch.float8_e4m3fn)
+    scale_s = (amax / _W_FP8MAX).to(torch.float32).view(1)
     return w_fp8, scale_s
-
-_ARCH_PROFILE = get_arch_profile(DEVICE)
-_USE_FAST_ACCUM = _ARCH_PROFILE.use_fast_accum
 
 
 def fp8_linear_tensor(x_fp8, scale_a, w_fp8, scale_s):
-    """Tensor-wise scaled_mm — uses cuBLAS FP8 path (2× faster than row-wise on Ada/Hopper/Blackwell)."""
+    """Tensor-wise FP8 GEMM (opt-in SM89 staged FP16-accum Triton, cuBLASLt _scaled_mm,
+    or BF16 W8A16 matmul fallback on GPUs without hardware FP8 MMA)."""
+    if _USE_SM89_FP16_ACCUM and x_fp8.is_cuda and w_fp8.shape[1] % 16 == 0:
+        return sm89_fp8_gemm(
+            x_fp8, scale_a, w_fp8, scale_s,
+            sa_is_scalar=True, sb_is_scalar=True, out_dtype=DTYPE,
+        )
     shape = x_fp8.shape
     x2d   = x_fp8.reshape(-1, shape[-1])
-    out   = torch._scaled_mm(
-        x2d, w_fp8.t(), scale_a=scale_a, scale_b=scale_s,
-        out_dtype=DTYPE, use_fast_accum=_USE_FAST_ACCUM,
-    )
+    if _SUPPORTS_FP8_MM:
+        out = torch._scaled_mm(
+            x2d, w_fp8.t(), scale_a=scale_a, scale_b=scale_s,
+            out_dtype=DTYPE, use_fast_accum=_USE_FAST_ACCUM,
+        )
+    else:
+        out = F.linear(x2d.to(DTYPE) * (scale_a * scale_s).to(DTYPE), w_fp8.to(DTYPE))
     return out.reshape(*shape[:-1], w_fp8.shape[0])
 
 _UNIT_SCALE = torch.ones(1, dtype=torch.float32, device=DEVICE)
 
+
+def _rowwise_fp8_supported() -> bool:
+    """Probe whether cuBLASLt/CUTLASS row-wise BF16 FP8 _scaled_mm is supported."""
+    if not _SUPPORTS_FP8_MM:
+        return False
+    try:
+        probe = torch.zeros(16, 16, device=DEVICE).to(torch.float8_e4m3fn)
+        torch._scaled_mm(
+            probe[:4], probe.t(),
+            scale_a=torch.ones(4, 1, device=DEVICE),
+            scale_b=torch.ones(1, 16, device=DEVICE),
+            out_dtype=DTYPE,
+            use_fast_accum=_ARCH_PROFILE.sm89_rowwise_fast_accum,
+        )
+        return True
+    except RuntimeError:
+        return False
+
+
+_ROWWISE_FP8 = _rowwise_fp8_supported() if torch.cuda.is_available() else False
+_SM89_ROWWISE_FAST_ACCUM = _ROWWISE_FP8 and _ARCH_PROFILE.sm89_rowwise_fast_accum
+
+
 def _use_tens_f32_fp8(M: int, K: int, N: int) -> bool:
+    if not _SUPPORTS_FP8_MM:
+        return False
+    if not _ROWWISE_FP8:
+        return True
+    # On Ada (SM89), PyTorch's native rowwise BF16 _scaled_mm with use_fast_accum=True
+    # dispatches CUTLASS 2.x (fused scale epilogue, half gateup HBM traffic, higher
+    # Golden Fidelity, and zero Triton-version sensitivity).
+    if _SM89_ROWWISE_FAST_ACCUM:
+        return False
     return M >= 64 and not (K == 4096 and N == 10304)
 
 def _fp8_mm_raw(x2d, w_fp8):
+    if _USE_SM89_FP16_ACCUM and x2d.is_cuda and w_fp8.shape[1] % 16 == 0:
+        return sm89_fp8_gemm(
+            x2d, None, w_fp8, None,
+            apply_scale=False, out_dtype=torch.float32,
+        )
     return torch._scaled_mm(
         x2d, w_fp8.t(), scale_a=_UNIT_SCALE, scale_b=_UNIT_SCALE,
         out_dtype=torch.float32, use_fast_accum=_USE_FAST_ACCUM,
@@ -236,12 +316,33 @@ def _fp8_linear_or_raw(x_fp8, scale_a, w_fp8, scale_s, raw_ok: bool = False):
     x2d   = x_fp8.reshape(-1, shape[-1])
     M, K  = x2d.shape
     N     = w_fp8.shape[0]
+    if _USE_SM89_FP16_ACCUM and x2d.is_cuda and K % 16 == 0 and scale_a.numel() == M and scale_s.numel() == N:
+        if raw_ok:
+            raw = sm89_fp8_gemm(
+                x2d, None, w_fp8, None,
+                apply_scale=False, out_dtype=torch.float32,
+            )
+            return raw, scale_a, scale_s
+        return sm89_fp8_gemm(
+            x2d, scale_a, w_fp8, scale_s,
+            apply_scale=True, sa_is_scalar=False, sb_is_scalar=False, out_dtype=DTYPE,
+        ).reshape(*shape[:-1], N)
     if _use_tens_f32_fp8(M, K, N) and scale_a.numel() == M and scale_s.numel() == N:
         raw = _fp8_mm_raw(x2d, w_fp8)
         if raw_ok:
             return raw, scale_a, scale_s
         return fp8_epilogue_scale(raw, scale_a, scale_s, out_dtype=DTYPE).reshape(*shape[:-1], N)
-    return torch._scaled_mm(x2d, w_fp8.t(), scale_a=scale_a, scale_b=scale_s, out_dtype=DTYPE).reshape(*shape[:-1], N)
+    if _SUPPORTS_FP8_MM:
+        return torch._scaled_mm(
+            x2d, w_fp8.t(), scale_a=scale_a, scale_b=scale_s,
+            out_dtype=DTYPE, use_fast_accum=_SM89_ROWWISE_FAST_ACCUM,
+        ).reshape(*shape[:-1], N)
+    x_bf16 = x2d.to(DTYPE) * scale_a.to(DTYPE)
+    if M <= 4:
+        return fp8w_bf16a_gemm(x_bf16, w_fp8, scale_s).reshape(*shape[:-1], N)
+    out = F.linear(x_bf16, w_fp8.to(DTYPE))
+    out.mul_(scale_s.to(DTYPE))
+    return out.reshape(*shape[:-1], N)
 
 def fp8_linear(x_fp8, scale_a, w_fp8, scale_s):
     return _fp8_linear_or_raw(x_fp8, scale_a, w_fp8, scale_s, raw_ok=False)
@@ -363,7 +464,8 @@ def _load_draft_head(w, lm_fp8_full=None, lm_s_full=None, tp_rank: int = 0, tp_s
     if not p.exists():
         print(f"[draft head] {p} not found — using the full {VOCAB}-row lm_head")
         return
-    meta = json.load(open(p))
+    with open(p, encoding="utf-8") as _f:
+        meta = json.load(_f)
     ids  = meta["ids"]
     if meta.get("vocab") not in (None, VOCAB):
         print(f"[draft head] {p} built for vocab {meta['vocab']} != {VOCAB} — ignoring")
@@ -401,7 +503,8 @@ def _load_reasoning_draft_head(w, src_fp8, src_s, tp_rank: int = 0, tp_size: int
         p = config.ROOT / p
     if not p.exists():
         return
-    meta = json.load(open(p))
+    with open(p, encoding="utf-8") as _f:
+        meta = json.load(_f)
     ids = meta["ids"]
     if meta.get("vocab") not in (None, VOCAB):
         print(f"[reasoning draft head] {p} built for vocab {meta['vocab']} != {VOCAB} — ignoring")
@@ -429,12 +532,46 @@ def _load_reasoning_draft_head(w, src_fp8, src_s, tp_rank: int = 0, tp_size: int
     print(f"[reasoning draft head] shortlist K={len(ids)} "
           f"({w.reason_draft_lm_fp8.numel()/1e6:.1f} MB vs {src_fp8.numel()/1e6:.0f} MB full)")
 
+class _Checkpoint:
+    """Lazy view of a safetensors checkpoint.
+
+    Reads tensors on demand from memory-mapped shards instead of loading all
+    BF16 weights into host RAM simultaneously.
+    """
+
+    def __init__(self, path):
+        self.shards, self.owner = {}, {}
+        for shard in sorted(Path(path).glob("*.safetensors")):
+            handle = safe_open(shard, framework="pt", device="cpu")
+            self.shards[shard.name] = handle
+            for key in handle.keys():
+                self.owner[key] = shard.name
+        if not self.shards:
+            raise FileNotFoundError(f"No .safetensors shards in {path}")
+
+    def __iter__(self):
+        return iter(self.owner)
+
+    def __contains__(self, key):
+        return key in self.owner
+
+    def __getitem__(self, key):
+        return self.shards[self.owner[key]].get_tensor(key)
+
+    def close(self):
+        self.shards.clear()
+
+
+def _embed(w, ids):
+    if isinstance(w.embed, PinnedBF16Embedding):
+        return embed_lookup_pinned_bf16(ids, w.embed)
+    return F.embedding(ids, w.embed)
+
+
 def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     tp_size = TP_SIZE if tp_size is None else int(tp_size)
     tp_rank = TP_RANK if tp_rank is None else int(tp_rank)
-    sd = {}
-    for shard in sorted(Path(path).glob("*.safetensors")):
-        sd.update(load_file(shard, device="cpu"))
+    sd = _Checkpoint(path)
     def t(key): return sd[key].to(DTYPE).to(DEVICE)
     def q(key): return fp8_quant_w(sd[key].to(DTYPE).to(DEVICE))
     def slice0(x):
@@ -455,10 +592,20 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     w        = W()
     w.tp_rank = tp_rank
     w.tp_size = tp_size
-    w.embed  = t("model.language_model.embed_tokens.weight")
+    if config.get_bool("PINNED_EMBED_OFFLOAD"):
+        try:
+            w.embed = PinnedBF16Embedding(sd["model.language_model.embed_tokens.weight"])
+            print(f"[sash] embed_tokens offloaded to zero-copy pinned host RAM "
+                  f"({w.embed.nbytes / 1e6:.1f} MB VRAM saved)", flush=True)
+        except Exception as exc:
+            print(f"[sash] pinned embed_tokens unavailable ({exc}); keeping on GPU", flush=True)
+            w.embed = t("model.language_model.embed_tokens.weight")
+    else:
+        w.embed = t("model.language_model.embed_tokens.weight")
     w.norm   = t("model.language_model.norm.weight")
     lm_key   = "lm_head.weight" if "lm_head.weight" in sd else "model.language_model.embed_tokens.weight"
-    lm_fp8_full, lm_s_full = fp8_quant_w(sd[lm_key].to(DTYPE).to(DEVICE))
+    # lm_head only runs on the FP32-accumulate decode GEMV path; always keep full 448.0 range.
+    lm_fp8_full, lm_s_full = fp8_quant_w(sd[lm_key].to(DTYPE).to(DEVICE), fp8_max=_FP8MAX)
     if tp_size == 2:
         v_half = VOCAB // 2
         w.lm_fp8 = lm_fp8_full[tp_rank * v_half : (tp_rank + 1) * v_half].contiguous()
@@ -542,7 +689,8 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     vp = "model.visual."
     if any(k.startswith(vp) for k in sd):
         import json
-        vcfg         = json.load(open(Path(path) / "config.json")).get("vision_config", {})
+        with open(Path(path) / "config.json", encoding="utf-8") as _f:
+            vcfg = json.load(_f).get("vision_config", {})
         w.vit        = W()
         w.vit.hidden = vcfg["hidden_size"]        # 768 (0.8B) or 1152 (9B)
         w.vit.heads  = vcfg["num_heads"]          # 12 or 16
@@ -597,7 +745,7 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     else:
         w.vit = None
 
-    del sd; gc.collect()
+    sd.close(); gc.collect()
     return w
 
 # ── per-request state ─────────────────────────────────────────────────────────
@@ -775,7 +923,7 @@ def _populate_mtp_prefill_chunk(ex, e_tail, x_tail, rc_tail, rs_tail, max_tokens
 
 def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
     T = input_ids.shape[1]
-    x = F.embedding(input_ids, ex.w.embed)
+    x = _embed(ex.w, input_ids)
     vis_override = getattr(ex, "_next_prefill_vision_embeds", None)
     skip_lm_head = bool(getattr(ex, "_next_prefill_skip_lm_head", False))
     p2p_vis_rows = int(getattr(ex, "_next_prefill_p2p_vis_rows", 0))
@@ -1123,7 +1271,7 @@ def _draft_sample(draft_logits, w):
 
 def _mtp_fc(hidden, cur_id, ex):
     w = ex.w
-    embed = F.embedding(cur_id, w.embed)
+    embed = _embed(w, cur_id)
     cat = torch.cat([gemma_rms_norm(embed,  w.mtp.pre_fc_norm_e),
                      gemma_rms_norm(hidden, w.mtp.pre_fc_norm_h)], dim=-1)
     return fp8w_bf16a_gemm(cat, w.mtp.fc_fp8, w.mtp.fc_s)
@@ -1233,18 +1381,27 @@ def _vit_rope_uncached(H, W, vit_w):
 
 def _vit_block(x, vb, cos, sin, vit_w):
     N    = x.shape[0]
+    tp_sharded = bool(getattr(vit_w, "tp_sharded", False))
+    tp_ctx = get_tp_ctx() if tp_sharded else None
+    heads = int(getattr(vit_w, "local_heads", vit_w.heads)) if tp_sharded else vit_w.heads
     h_fp8, sa = fused_layer_norm_fp8_tensor(x, vb.n1w, vb.n1b)
     qkv_raw   = fp8_linear_tensor(h_fp8, sa, vb.qkv_fp8, vb.qkv_s)
-    q, k, v   = fused_vit_qkv_bias_rope(qkv_raw, vb.qkv_b, cos, sin, vit_w.heads)
+    q, k, v   = fused_vit_qkv_bias_rope(qkv_raw, vb.qkv_b, cos, sin, heads)
     attn      = flash_attn_func(q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0))  # [1,N,H,D]
     attn_fp8, sa2 = fp8_quant_tensor(attn.reshape(N, -1))
-    fused_add_bias_(x, fp8_linear_tensor(attn_fp8, sa2, vb.proj_fp8, vb.proj_s), vb.proj_b)
+    proj_out  = fp8_linear_tensor(attn_fp8, sa2, vb.proj_fp8, vb.proj_s)
+    if tp_ctx is not None:
+        tp_ctx.allreduce_bf16_(proj_out)
+    fused_add_bias_(x, proj_out, vb.proj_b)
     h_fp8, sa = fused_layer_norm_fp8_tensor(x, vb.n2w, vb.n2b)
     fc1_fp8, sa2 = fused_bias_gelu_fp8q(
         fp8_linear_tensor(h_fp8, sa, vb.fc1_fp8, vb.fc1_s),
         vb.fc1_b, pad_to=vb.fc2_fp8.shape[1],
     )
-    fused_add_bias_(x, fp8_linear_tensor(fc1_fp8, sa2, vb.fc2_fp8, vb.fc2_s), vb.fc2_b)
+    fc2_out   = fp8_linear_tensor(fc1_fp8, sa2, vb.fc2_fp8, vb.fc2_s)
+    if tp_ctx is not None:
+        tp_ctx.allreduce_bf16_(fc2_out)
+    fused_add_bias_(x, fc2_out, vb.fc2_b)
     return x
 
 def _vit_forward_eager(pixel_values, grid_thw, vit_w):
@@ -1465,6 +1622,8 @@ class GraphExecutor:
         self._mtp_prefill_pos = 0
         self._mtp_prefill_rope_pos = 0
         self.graph       = None
+        self.mtp_graph   = None
+        self._use_unified_step_graph = False
         self.capturing   = False
         self._close_ids  = None                  # lazily built by close_turn_ids()
         self._step_kv_rows  = 0                  # KV rows the last decode step kept
@@ -1485,6 +1644,71 @@ class GraphExecutor:
                 self.setup_graph()
         from sash.diagnostics.phase_decode_timing import make_event_pool
         self._phase_timing_pool = make_event_pool()
+
+    def describe_dispatch(self) -> dict[str, object]:
+        """Return the active kernel dispatch table selected by this executor."""
+        arch = self.arch
+        kv_b = self.kv_backend
+
+        if arch.vit_fp8_opt and arch.is_sm90:
+            vit_attn = f"{arch.vit_attn_mode} (SM90 FP8 ViT)"
+        else:
+            vit_attn = f"{ATTENTION_BACKEND} ({flash_attn_func.__module__})"
+
+        llm_prefill_attn, main_decode_attn = kv_b.describe_attn(ATTENTION_BACKEND)
+        mtp_decode_attn = f"{ATTENTION_BACKEND} ({flash_attn_with_kvcache.__module__})"
+
+        decode_gemm = "fp8a_fp8w_fused" if arch.fused_fp8_decode else "fp8w_bf16a_triton"
+        if not _SUPPORTS_FP8_MM:
+            fp8_gemm = f"unfused_dequant (no hardware FP8 MMA) / decode: {decode_gemm}"
+        elif _use_tens_f32_fp8(128, 4096, 4096):
+            fp8_gemm = (
+                f"scaled_mm_f32_epilogue (rowwise={_ROWWISE_FP8}, fast_accum={_USE_FAST_ACCUM}) "
+                f"/ decode: {decode_gemm}"
+            )
+        else:
+            fp8_gemm = (
+                f"scaled_mm (rowwise={_ROWWISE_FP8}, fast_accum={_USE_FAST_ACCUM}) "
+                f"/ decode: {decode_gemm}"
+            )
+
+        conv_mod = causal_conv1d_fn.__module__
+        conv_path = (
+            "causal_conv1d_cuda"
+            if conv_mod.startswith("causal_conv1d")
+            else f"triton_fallback ({conv_mod})"
+        )
+
+        vit_graphs = bool(getattr(self.w.vit, "_cuda_graph_cache", None)) if self.w.vit is not None else False
+        decode_graphs = self.graph is not None and self.mtp_graph is not None
+        unified_graph = bool(self._use_unified_step_graph)
+
+        if self.tp_size <= 1:
+            tp_comms = "single-GPU (TP=1)"
+        else:
+            transport = self.tp_ctx.transport if self.tp_ctx is not None else "p2p"
+            if "shm" in str(transport).lower():
+                tp_comms = f"TP={self.tp_size} Mapped SHM ({transport})"
+            else:
+                tp_comms = f"TP={self.tp_size} NVLink P2P"
+
+        return {
+            "vit_attn_backend": vit_attn,
+            "llm_prefill_attn_backend": llm_prefill_attn,
+            "main_decode_attn_backend": main_decode_attn,
+            "mtp_decode_attn_backend": mtp_decode_attn,
+            "kv_cache_backend": kv_b.kind,
+            "fp8_gemm_path": fp8_gemm,
+            "causal_conv1d_path": conv_path,
+            "cuda_graphs": {
+                "vit": vit_graphs,
+                "decode": decode_graphs,
+                "unified_decode": unified_graph,
+            },
+            "tp_comms_path": tp_comms,
+            "action_grammar": self.action_grammar is not None,
+            "sparse_grammar_head": bool(self.action_grammar and self.action_grammar.sparse_head),
+        }
 
     def set_action_only(self, enabled):
         if type(enabled) is not bool:
@@ -1787,7 +2011,7 @@ class GraphExecutor:
         for _ in range(3):
             self.cos.copy_(self.rope_cos[pos:pos+T])
             self.sin.copy_(self.rope_sin[pos:pos+T])
-            x = F.embedding(self.tok, w.embed)
+            x = _embed(w, self.tok)
             hidden = decode_trunk_forward(x, w, self, self.cos, self.sin)
             self.kv_seq += T   # external increment — not captured in graph
             _target_head(hidden, self)
@@ -1806,7 +2030,7 @@ class GraphExecutor:
         g1 = torch.cuda.CUDAGraph()
         self.capturing = True
         with torch.cuda.graph(g1):
-            x = F.embedding(self.tok, w.embed)
+            x = _embed(w, self.tok)
             hidden = decode_trunk_forward(x, w, self, self.cos, self.sin)
             out = _target_head(hidden, self)   # [1, T, VOCAB] (or half shard on rank 1)
         self.capturing = False

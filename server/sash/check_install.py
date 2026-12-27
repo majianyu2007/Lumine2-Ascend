@@ -220,25 +220,52 @@ def main():
         flash_attn_func,
         flash_attn_with_kvcache,
     )
-    for name in ('torchvision', 'transformers', 'fla', 'causal_conv1d', 'fastapi', 'uvicorn'):
+    is_rocm = getattr(torch.version, "hip", None) is not None
+    for name in ('torchvision', 'transformers', 'fla', 'fastapi', 'uvicorn'):
         importlib.import_module(name)
     # The third-party symbols the server imports; fail here rather than at model load.
     from transformers import AutoProcessor, AutoTokenizer  # noqa: F401
     from transformers.image_processing_utils_fast import SizeDict  # noqa: F401
     from fla.ops.gated_delta_rule import chunk_gated_delta_rule  # noqa: F401
-    from causal_conv1d import causal_conv1d_fn  # noqa: F401
-    packages = ('torch', 'torchvision', 'triton', 'transformers', 'flash-linear-attention',
-                'causal-conv1d', 'flash_attn_3')
-    versions = {p: importlib.metadata.version(p) for p in packages if p != 'flash_attn_3' or ATTENTION_BACKEND == 'fa3'}
+    try:
+        from causal_conv1d import causal_conv1d_fn  # noqa: F401
+        has_causal_conv1d = True
+    except ImportError:
+        from sash.kernels.causal_conv1d_triton import causal_conv1d_fn  # noqa: F401
+        has_causal_conv1d = False
+    packages = ('torch', 'torchvision', 'triton', 'triton-windows', 'transformers',
+                'flash-linear-attention', 'causal-conv1d', 'nvidia-cutlass-dsl',
+                'apache-tvm-ffi', 'cuda-bindings', 'flash_attn_3')
+    versions = {}
+    for p in packages:
+        if p == 'flash_attn_3' and ATTENTION_BACKEND != 'fa3':
+            continue
+        if p == 'causal-conv1d' and not has_causal_conv1d:
+            continue
+        try:
+            versions[p] = importlib.metadata.version(p)
+        except importlib.metadata.PackageNotFoundError:
+            pass
     result = dict(python=sys.version.split()[0], machine=platform.machine(), packages=versions,
-                  attention_module=flash_attn_func.__module__, defaults=config.snapshot())
+                  rocm_hip=getattr(torch.version, "hip", None),
+                  attention_backend=ATTENTION_BACKEND, attention_module=flash_attn_func.__module__,
+                  causal_conv1d_module=causal_conv1d_fn.__module__, defaults=config.snapshot())
     sm120_ready = False
     if not args.imports_only:
         if not torch.cuda.is_available():
             raise RuntimeError('No CUDA GPU visible. Run on a GPU node; --imports-only is build-time validation only.')
         capability = torch.cuda.get_device_capability()
-        if ATTENTION_BACKEND == 'fa3' and capability != (9, 0):
-            raise RuntimeError(f'This FA3 build requires Hopper SM90; found {capability}. RTX 5090/SM120 needs a different backend/build; no silent fallback.')
+        if is_rocm:
+            try:
+                gcn = (getattr(torch.cuda.get_device_properties(), 'gcnArchName', '') or '').split(':', 1)[0]
+            except Exception:
+                gcn = ''
+            rocm_tag = f'ROCm {gcn}' if gcn else f'ROCm {capability}'
+        else:
+            rocm_tag = ''
+        if ATTENTION_BACKEND == 'fa3' and (is_rocm or capability != (9, 0)):
+            found_tag = rocm_tag if is_rocm else str(capability)
+            raise RuntimeError(f'This FA3 build requires Hopper SM90; found {found_tag}. RTX 5090/SM120 and ROCm GPUs need a different backend/build; no silent fallback.')
         result.update(gpu=torch.cuda.get_device_name(), capability=capability)
         for name in ('sash.kernels.arch_profile', 'sash.kernels.kv_backend', 'sash.kernels.decode_dequant',
                      'sash.kernels.gdn_t4', 'sash.kernels.decode_gemm_bk',
@@ -250,6 +277,8 @@ def main():
         result['arch_profile'] = {
             'arch_name': arch.arch_name,
             'sm_count': arch.sm_count,
+            'is_rocm': arch.is_rocm,
+            'supports_fp8_mm': arch.supports_fp8_mm,
             'kv_backend_kind': arch.kv_backend_kind,
             'decode_nsplit': arch.decode_nsplit,
             'unified_decode_graph': arch.unified_decode_graph,
@@ -258,10 +287,13 @@ def main():
         }
         from sash.kernels import sm120_fmha
         if arch.is_sm120:
-            sm120_fmha._check_cutlass_dsl_version()
-            sm120_ready = True
+            if sm120_fmha.is_available():
+                sm120_ready = True
+            else:
+                result['sm120_fmha'] = 'unavailable (falling back to paged_fp8 Triton prefill)'
         else:
-            result['sm120_fmha'] = f'skipped (requires SM120; found SM{capability[0]}{capability[1]})'
+            gpu_tag = rocm_tag if is_rocm else f'SM{capability[0]}{capability[1]}'
+            result['sm120_fmha'] = f'skipped (requires SM120; found {gpu_tag})'
     if args.smoke:
         with torch.inference_mode():
             for dim in (72, 256):
@@ -310,10 +342,19 @@ def main():
                 result['sm120_fmha_smoke'] = 'passed'
             else:
                 result['sm120_fmha_smoke'] = result['sm120_fmha']
+                if arch.is_rocm or capability >= (8, 9):
+                    q_pf8 = torch.randn(1, 16, 16, 256, device='cuda', dtype=torch.bfloat16)
+                    for ns in (1, 2):
+                        out_triton = pkv.fused_prefill_attn_fp8_paged(
+                            q_pf8, kp, vp, 512, 256 ** -0.5,
+                            nsplit=ns, use_fp8_dot=arch.supports_fp8_mm,
+                        )
+                        assert torch.isfinite(out_triton).all()
+                    result['paged_fp8_triton_prefill_smoke'] = 'passed'
             qd_p = torch.randn(1, 4, 16, 256, device='cuda', dtype=torch.bfloat16)
             assert torch.isfinite(pkv.fused_decode_attn_fp8_paged(
                 qd_p, kp, vp, torch.tensor([12], dtype=torch.int32, device='cuda'), 4, 256 ** -0.5)).all()
-            if capability == (9, 0) and ATTENTION_BACKEND == 'fa3':
+            if (not is_rocm) and capability == (9, 0) and ATTENTION_BACKEND == 'fa3':
                 kc_bf = torch.zeros(1, 512, 4, 256, device='cuda', dtype=torch.bfloat16)
                 vc_bf = torch.zeros(1, 512, 4, 256, device='cuda', dtype=torch.bfloat16)
                 k_new = torch.randn(1, 16, 4, 256, device='cuda', dtype=torch.bfloat16)

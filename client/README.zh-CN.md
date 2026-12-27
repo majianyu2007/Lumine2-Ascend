@@ -1,11 +1,11 @@
 <h1 align="center">Lumine2 Client</h1>
-<p align="center">Windows 游戏交互与实时评测</p>
+<p align="center">Windows 与 Linux 上的游戏交互与实时评测</p>
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong></p>
 <p align="center"><a href="../README.zh-CN.md">项目总览</a> · <a href="#quick-start">快速开始</a> · <a href="docs/INSTALL.zh-CN.md">安装指南</a> · <a href="docs/CONFIGURATION.zh-CN.md">配置附录</a> · <a href="../server/README.zh-CN.md">服务端</a></p>
 
 捕获当前游戏画面，向模型服务发送请求，再执行返回的键鼠动作。游戏持续运行，推理与动作执行并行，客户端记录每一步的结果与时间。
 
-**运行环境：** Windows · Python 3.10+ · 已启动的游戏 · 可访问的模型服务。
+**运行环境：** Windows 或 Linux 桌面（[实验性](docs/INSTALL.zh-CN.md#linux)） · Python 3.10+ · 已启动的游戏 · 可访问的模型服务。
 
 <table align="center" width="100%" style="display: table; width: 100%; table-layout: fixed;">
   <tr>
@@ -29,7 +29,7 @@
 powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-脚本步骤：**准备 Python 环境 → 安装客户端 → 检查启动入口**，各步注释与进度提示均为中英文对照。
+脚本步骤：**准备 Python 环境 → 安装客户端 → 检查启动入口**，各步注释与进度提示均为中英文对照。在 Linux 上请改为执行 `bash install.sh`，并参阅 [Linux 说明](docs/INSTALL.zh-CN.md#linux)。
 
 看到 `Client installation complete` 后，进入下一步。
 
@@ -64,7 +64,34 @@ API 地址的端口应与第 2 步一致；`--start-delay 5` 表示等待 5 秒�
 
 客户端连接 `MODEL_API_URL` 指定的已启动服务，并加载《赛博朋克 2077》的 system prompt。在倒计时内切到游戏窗口；按 **Ctrl+F12** 或 **Ctrl+C** 停止。任务与进程名可在 [config.json](config.json) 中设置，或使用 `--game`、`--instruction` 和 `--process-name` 参数。
 
+### 可选的推理服务地址
+
+标准流程启动并连接官方 SASH Server。若要在本次运行中连接其他兼容服务，可用 `--model-api-url` 指定服务根地址、`/v1` 根地址，或完整的 `/v1/chat/completions`、`/chat/completions` 地址。以下命令连接已在本机 8765 端口启动的兼容服务。
+
+```powershell
+python run.py --game cyberpunk_2077_en --model-api-url http://127.0.0.1:8765
+```
+
+该参数在本次运行中优先于 `MODEL_API_URL` 和 `MODEL_BASE_URL`。服务需要提供 Lumine 动作以及 `/health` 和 `/reset`。即时模式发送 `action_only`，思考模式还要求返回 `reasoning_context.history`。采样和上下文策略由服务端控制。请填写最终服务地址，客户端将重定向视为错误。[Lumine API](../server/docs/API.zh-CN.md) · [连接设置](docs/CONFIGURATION.zh-CN.md#connection)
+
 分机部署时，将示例中的 `MODEL_API_URL` 替换为 `http://<服务器地址>:<端口>/v1/chat/completions`，端口须与 Server 一致。完整流程与日志说明见[安装指南](docs/INSTALL.zh-CN.md)，连接参数见[配置附录](docs/CONFIGURATION.zh-CN.md#connection)。
+
+### 可选的自适应移动续接
+
+默认沿用已有的批次松键配置。若希望在等待下一批动作时短暂保持已按住的移动键，可把以下设置合并到现有配置中。
+
+```json
+{
+  "action_continuity": {"mode": "adaptive", "max_extension_ms": 180, "visual_feedback": true},
+  "games": {
+    "cyberpunk_2077_en": {
+      "action_profile": {"W": "continuous", "A": "continuous", "S": "continuous", "D": "continuous", "Space": "pulse"}
+    }
+  }
+}
+```
+
+只有明确标记为 `continuous` 的移动键可在最后一片动作执行完后继续保持。自适应等待默认 180 ms，硬上限 250 ms。带思考的回复不计入动作延迟估计，收到这类回复后会松开续接的移动键。日志分别记录六片动作的完成时间和续接时长。[自适应续接设置和日志字段](docs/CONFIGURATION.zh-CN.md#adaptive-handoff)
 
 ## 2. 按需查阅
 
@@ -85,7 +112,8 @@ API 地址的端口应与第 2 步一致；`--start-delay 5` 表示等待 5 秒�
 
 ```text
 client/
-├── install.ps1       环境与依赖安装
+├── install.ps1       环境与依赖安装（Windows）
+├── install.sh        环境安装与桌面环境检查（Linux）
 ├── lumine2_client/
 │   ├── run.py            入口：实时评测调度循环
 │   ├── cli.py            命令行参数、提示词加载与占位符替换、启动流程
@@ -98,9 +126,14 @@ client/
 │   │   ├── interruptible.py  模型客户端的包装：按 Ctrl+F12 可中断请求，启动时只 reset 一次
 │   │   └── action_protocol.py  模型动作格式：动作解析、鼠标拆分、按键名映射、与提示词一致的时序常量（OBS_FPS、ACTION_FPS、NUM_CHUNK）
 │   └── env/
-│       ├── game_env.py   Gymnasium 封装：截图、窗口焦点、动作执行（含高精度 ActionTimer）
-│       ├── windows_input.py  按键、鼠标按钮、相对移动和滚轮输入
-│       └── stop_hotkey.py    Ctrl+F12 停止热键，以及各线程共用的停止事件
+│       ├── game_env.py         Gymnasium 封装：截图、窗口焦点、动作执行（含高精度 ActionTimer）
+│       ├── stop_hotkey.py      Ctrl+F12 停止热键，以及各线程共用的停止事件
+│       ├── windows_desktop.py  Windows：截图、窗口焦点与按键状态
+│       ├── windows_input.py    Windows：按键、鼠标按钮、相对移动和滚轮输入
+│       ├── linux_desktop.py    Linux：窗口焦点、按键状态与后端入口
+│       ├── linux_input.py      Linux：uinput 虚拟键盘和鼠标
+│       ├── linux_capture.py    Linux：经 GStreamer 的 portal/PipeWire 与 X11 截图
+│       └── linux_x11.py        Linux：经 libX11 查找 X11/XWayland 窗口
 ├── prompts/          游戏提示词与模式结尾
 ├── config.json       用户配置
 ├── docs/             安装与配置指南
@@ -108,7 +141,7 @@ client/
 └── run.py            Python 命令行入口
 ```
 
-依赖方向为 `run` → `cli` → `config` / `model` / `env`；`lumine2_client/model/action_protocol.py` 被 `run`、`cli`、`config`、`model` 共用；`env` 不依赖其他模块。
+依赖方向为 `run` → `cli` → `config` / `model` / `env`；`lumine2_client/model/action_protocol.py` 被 `run`、`cli`、`config`、`model` 共用，并定义与提示词一致的 `OBS_FPS`、`ACTION_FPS` 和 `NUM_CHUNK` 时序常量；`env` 不依赖其他模块，由 `env/__init__.py` 选择 Windows 或 Linux 后端。`game_env.py` 包含高精度的 `ActionTimer`。
 
 修改包结构或命令行入口后，请重新执行 `python -m pip install -e .`。
 
@@ -116,4 +149,4 @@ client/
 
 ## 4. 许可证
 
-本项目的代码与文档采用 [Apache License 2.0](LICENSE)。第三方依赖保留各自许可证及版权声明。
+本项目的代码与文档采用 [Apache License 2.0](../LICENSE)。第三方依赖保留各自许可证及版权声明。

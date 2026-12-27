@@ -13,7 +13,7 @@ from sash import config
 
 # Variables owned by CUDA, PyTorch, CUTLASS or the OS rather than this project.
 EXTERNAL = {"CUDA_VISIBLE_DEVICES", "XDG_CACHE_HOME", "TORCH_EXTENSIONS_DIR",
-            "TORCH_CUDA_ARCH_LIST", "CUTE_DSL_ARCH"}
+            "TORCH_CUDA_ARCH_LIST", "CUTE_DSL_ARCH", "CC", "CUDA_PATH", "CUDA_HOME"}
 
 
 class ApplyDefaultsTests(unittest.TestCase):

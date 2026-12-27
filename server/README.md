@@ -7,22 +7,24 @@ Real-time inference and an OpenAI-compatible API for Lumine 2, built on Qwen3.5-
 
 <a id="deployment"></a>
 
-**Requirements:** Linux / WSL2 · Python 3.13 · CUDA 13.0 / 13.3 · NVIDIA RTX 5090 (SM120) / H100 (SM90); other GPUs are not guaranteed.
+**Requirements:** Linux / WSL2 or **Native Windows (`win_amd64`, zero C++ build)** · Python 3.13 · NVIDIA RTX 50-series (SM120) / H100 (SM90) / **RTX 40-series (SM89)**.
 
 <details>
-<summary>Deployment: local WSL2 or a separate Linux server</summary>
+<summary>Deployment: native Windows, local WSL2, or a separate Linux server</summary>
 
-### Why Does Server Use a Linux Environment?
+### Native Windows vs. WSL2 / Linux
 
-Server accelerates inference with PyTorch / CUDA, FlashAttention, Triton and custom CUDA extensions. Its current installation workflow targets Linux. Upstream support guides this choice: [Triton's supported platforms](https://github.com/triton-lang/triton#compatibility) list Linux, and [FlashAttention's installation requirements](https://github.com/Dao-AILab/flash-attention#installation-and-features) specify Linux while noting that Windows compilation needs more testing. We therefore recommend a Linux environment for Server and its optimized kernels; native Windows server execution has not been validated.
+Server runs on **Linux / WSL2** with compiled FlashAttention / `causal-conv1d` extensions, and also runs **natively on Windows (`win_amd64`)** using the zero-C++-build `ATTENTION_BACKEND=portable` + `causal_conv1d_triton` path with official PyPI wheels (`triton-windows` and `nvidia-cutlass-dsl[cu13]`):
+- **RTX 50-series (SM120)** on native Windows uses `sm120_fmha` FP8 TMA prefill (near-parity with Linux up to 128K context) with no Visual Studio or CUDA Toolkit required.
+- **RTX 40-series (SM89)** uses the GQA-packed paged-FP8 split-KV Triton prefill kernel (`fused_prefill_attn_fp8_paged`) directly on FP8 Tensor Cores.
 
-### One Windows PC: WSL2 Recommended
+See the [native Windows installation steps](docs/INSTALL.md#native-windows) to install and test in PowerShell.
 
-On an **RTX 5090 Windows laptop or desktop**, the game and Client run directly on Windows, while Server runs in WSL2. [WSL2 (Windows Subsystem for Linux)](https://learn.microsoft.com/en-us/windows/wsl/about) runs a real Linux kernel in a lightweight virtual machine. Installing a distribution such as Ubuntu gives you a Linux terminal on that same Windows PC, without another computer or switching between operating systems.
+### One Windows PC: Native Windows or WSL2
 
-Server accesses the PC's NVIDIA GPU through [CUDA on WSL](https://docs.nvidia.com/cuda/wsl-user-guide/index.html): install the GPU driver on Windows, and the Linux CUDA Toolkit and server Python environment inside WSL2. Client uses its own Windows Python environment and connects to Server at `http://localhost:8000`.
+On an **RTX 5090 / 4090 Windows laptop or desktop**, you can either run Server directly on Windows ([native Windows guide](docs/INSTALL.md#native-windows)) or run Server inside WSL2 while the game and Client run on Windows. Client connects to Server at `http://localhost:8000` in both cases.
 
-WSL2 is recommended for compatibility with Linux inference dependencies and access to optimized GPU kernels. Actual performance still depends on the GPU, available VRAM and game workload. On one PC, the game and model share GPU resources; size the context according to the [environment and VRAM notes](docs/INSTALL.md#step-1).
+On one PC, the game and model share GPU resources; size the context according to the [environment and VRAM notes](docs/INSTALL.md#step-1).
 
 ### Windows Client + Linux Server: No WSL2 Needed
 
@@ -30,7 +32,8 @@ If you have a separate Linux GPU host, install and run Server directly on it. Th
 
 | Deployment | Where Server runs | Client connection URL |
 |---|---|---|
-| One Windows laptop or desktop | Linux environment in local WSL2 | `http://localhost:8000` |
+| One Windows PC (native) | Native Windows (`win_amd64`, zero build) | `http://localhost:8000` |
+| One Windows PC (WSL2) | Linux environment in local WSL2 | `http://localhost:8000` |
 | Windows PC + Linux GPU host | Linux server; no WSL2 | `http://<server-address>:8000` |
 
 Follow the [server installation guide](docs/INSTALL.md) for setup commands.

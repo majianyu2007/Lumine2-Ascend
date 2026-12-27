@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "lumine2-client"
 version = "0.1.0"
-description = "Real-time evaluation of game-playing models on Windows PC games."
+description = "Real-time evaluation of game-playing models on Windows and Linux PC games."
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
@@ -19,10 +19,12 @@ dependencies = [
     "psutil>=5.9",
     "pywin32>=306; sys_platform == 'win32'",
     "windows-capture>=2.0,<3; sys_platform == 'win32'",
+    "jeepney>=0.8; sys_platform == 'linux'",
 ]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 
@@ -30,10 +32,13 @@ classifiers = [
 lumine2-client = "lumine2_client.run:main"
 
 [tool.setuptools]
-packages = ["lumine2_client", "lumine2_client.model", "lumine2_client.env", "lumine2_client.prompts"]
+packages = ["lumine2_client", "lumine2_client.model", "lumine2_client.env",
+            "lumine2_client.prompts", "lumine2_client.prompts.games",
+            "lumine2_client.prompts.modes"]
 
 [tool.setuptools.package-dir]
 "lumine2_client.prompts" = "prompts"
 
 [tool.setuptools.package-data]
-"lumine2_client.prompts" = ["games/*.txt", "modes/*.txt"]
+"lumine2_client.prompts.games" = ["*.txt"]
+"lumine2_client.prompts.modes" = ["*.txt"]

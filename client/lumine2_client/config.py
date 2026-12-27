@@ -3,6 +3,7 @@
 import json
 
 from lumine2_client.model.action_protocol import canonical_key
+from lumine2_client.env.action_continuity import ContinuitySettings, action_profile
 from lumine2_client.paths import CONFIG_PATH
 
 
@@ -10,8 +11,8 @@ from lumine2_client.paths import CONFIG_PATH
 # for every game, and "games" overrides them per prompt name. process_name only
 # makes sense per game.
 REQUIRED_CONFIG_FIELDS = {"default_instruction", "default_handoff_release_keys"}
-CONFIG_FIELDS = REQUIRED_CONFIG_FIELDS | {"games"}
-GAME_CONFIG_FIELDS = {"instruction", "process_name", "handoff_release_keys"}
+CONFIG_FIELDS = REQUIRED_CONFIG_FIELDS | {"games", "action_continuity"}
+GAME_CONFIG_FIELDS = {"instruction", "process_name", "handoff_release_keys", "action_profile"}
 
 
 def read_config(config_path, known_games):
@@ -46,6 +47,12 @@ def _check_section(section, allowed, where):
     for field in ("default_instruction", "instruction", "process_name"):
         if field in section and (not isinstance(section[field], str) or not section[field].strip()):
             raise ValueError(f"{where}: {field} must be a non-empty string")
+    for field, parse in (("action_continuity", ContinuitySettings.read), ("action_profile", action_profile)):
+        if field in section:
+            try:
+                section[field] = parse(section[field])
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{where}: invalid {field}: {exc}") from exc
     for field in ("default_handoff_release_keys", "handoff_release_keys"):
         if field not in section:
             continue
@@ -66,8 +73,10 @@ def apply_config(args, known_games):
 
     if args.instruction is None:
         args.instruction = game_config.get("instruction", config["default_instruction"])
-    if args.process_name is None:
+    if args.process_name is None and getattr(args, "window_id", None) is None:
         args.process_name = game_config.get("process_name")
         if args.process_name is not None:
             args.process_name = args.process_name.strip()
     args.handoff_release_keys = game_config.get("handoff_release_keys", config["default_handoff_release_keys"])
+    args.action_continuity = config.get("action_continuity", ContinuitySettings())
+    args.action_profile = game_config.get("action_profile", {})

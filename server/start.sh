@@ -7,7 +7,7 @@ export APP_DIR="$(cd -- "$APP_DIR" && pwd)"
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
     cat <<'EOF'
 Usage: MODEL_PATH=/path/to/checkpoint bash start.sh [server arguments]
-After install.sh, the saved model path and CUDA Toolkit are loaded automatically.
+After install.sh (or install_rocm.sh), the saved model path and GPU toolkit settings are loaded automatically.
 Defaults: paged split-KV FP8 attention, ViT/decode CUDA graphs, reasoning on, 128K, rebalanced draft4096.
 Uses .venv/bin/python if installed; override with PYTHON_BIN or VENV_DIR.
 Alternative download: MODEL_REPO=owner/repo [MODEL_REVISION=sha] [MODEL_CHECKPOINT=subdir].
@@ -48,6 +48,35 @@ if [[ -f "$APP_DIR/.install-cache/launch.env" ]]; then
     if [[ -n "$CUDA_HOME" ]]; then
         export PATH="$CUDA_HOME/bin:$PATH"
         export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    fi
+    if [[ -n "${LUMINE_VENV_DIR:-}" && -z "${VENV_DIR:-}" ]]; then
+        export VENV_DIR="$LUMINE_VENV_DIR"
+    fi
+    if [[ -n "${LUMINE_ROCM_PATH:-}" ]]; then
+        export ROCM_PATH="${ROCM_PATH:-$LUMINE_ROCM_PATH}"
+        if [[ -e /dev/dxg ]]; then
+            # Strip WSL2 Windows drive mounts (/mnt/c, etc.) so ROCm/Triton use Linux toolchains.
+            _rocm_cleaned_path=$(printf '%s' "$PATH" | tr ':' '\n' | { grep -Ev '^/mnt/[a-zA-Z](/|$)' || true; } | paste -sd:)
+            export PATH="$ROCM_PATH/bin${_rocm_cleaned_path:+:$_rocm_cleaned_path}"
+        else
+            export PATH="$ROCM_PATH/bin:$PATH"
+        fi
+        export LD_LIBRARY_PATH="$ROCM_PATH/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+    fi
+    if [[ -n "${LUMINE_HSA_ENABLE_DXG_DETECTION:-}" ]]; then
+        export HSA_ENABLE_DXG_DETECTION="${HSA_ENABLE_DXG_DETECTION:-$LUMINE_HSA_ENABLE_DXG_DETECTION}"
+    fi
+    if [[ -n "${LUMINE_HSA_OVERRIDE_GFX_VERSION:-}" ]]; then
+        export HSA_OVERRIDE_GFX_VERSION="${HSA_OVERRIDE_GFX_VERSION:-$LUMINE_HSA_OVERRIDE_GFX_VERSION}"
+    fi
+    if [[ -n "${LUMINE_ROCPROFILER_REGISTER_ENABLED:-}" ]]; then
+        export ROCPROFILER_REGISTER_ENABLED="${ROCPROFILER_REGISTER_ENABLED:-$LUMINE_ROCPROFILER_REGISTER_ENABLED}"
+    fi
+    if [[ -n "${LUMINE_TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL:-}" ]]; then
+        export TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL="${TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL:-$LUMINE_TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL}"
+    fi
+    if [[ -n "${LUMINE_CC:-}" ]]; then
+        export CC="${CC:-$LUMINE_CC}"
     fi
 fi
 if [[ -z "${PYTHON_BIN:-}" ]]; then

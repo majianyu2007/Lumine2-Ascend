@@ -18,6 +18,7 @@ import ctypes
 import multiprocessing as mp
 from multiprocessing import shared_memory
 import os
+import signal
 import threading
 import time
 import traceback
@@ -28,6 +29,7 @@ import torch
 from sash.kernels.tp2_p2p import (
     TP2Context,
     parse_visible_devices,
+    resolve_tp2_transport,
     set_tp_ctx,
     validate_nv12_pair,
 )
@@ -135,6 +137,10 @@ def _rank1_worker_main(
     shm = None
     tp_ctx = None
     try:
+        try:
+            ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGTERM)
+        except Exception:
+            pass
         for k, v in env_snapshot.items():
             os.environ[k] = v
         os.environ["TP_SIZE"] = "2"
@@ -142,14 +148,22 @@ def _rank1_worker_main(
         _pin_numa0_cores(rank=1)
 
         torch.cuda.set_device(1)
-        tp_ctx = TP2Context(rank=1, device_idx=1, peer_device_idx=0)
-        set_tp_ctx(tp_ctx)
-
-        # Exchange IPC slab handles with Rank 0
-        conn.send(("ipc_handle", tp_ctx.ipc_handle))
+        transport = env_snapshot.get("TP2_TRANSPORT", "p2p")
         tag, peer_handle = conn.recv()
         assert tag == "ipc_handle", f"Unexpected handshake tag: {tag}"
+        shm_path = None
+        if transport == "shm":
+            txt = peer_handle.decode("utf-8")
+            if not txt.startswith("shm:"):
+                raise RuntimeError(f"Rank 1 expected shm handle, got {peer_handle!r}")
+            shm_path = txt[len("shm:"):]
+        tp_ctx = TP2Context(
+            rank=1, device_idx=1, peer_device_idx=0,
+            transport=transport, shm_path=shm_path,
+        )
+        set_tp_ctx(tp_ctx)
         tp_ctx.attach_peer(peer_handle)
+        conn.send(("ipc_handle", tp_ctx.ipc_handle))
 
         # Import engine AFTER TP_RANK=1 & tp_ctx are installed so DEVICE/local heads match Rank 1.
         from sash.kernels import triton_jit_guard as _r1_jit_guard
@@ -410,6 +424,7 @@ class TP2Coordinator:
         names = [torch.cuda.get_device_name(i) for i in range(min(n_dev, 2))]
         can01 = torch.cuda.can_device_access_peer(0, 1) if n_dev >= 2 else False
         can10 = torch.cuda.can_device_access_peer(1, 0) if n_dev >= 2 else False
+        transport = resolve_tp2_transport((can01, can10))
         vis_ids = parse_visible_devices(os.environ.get("CUDA_VISIBLE_DEVICES"))
         validate_nv12_pair(
             names,
@@ -417,11 +432,22 @@ class TP2Coordinator:
             can_p2p=(can01, can10),
             allow_any_pair=allow_any,
             allow_pcie_nv12_pair=allow_pcie_nv12,
+            require_p2p=(transport == "p2p"),
         )
+        cap0 = torch.cuda.get_device_capability(0)
+        cap1 = torch.cuda.get_device_capability(1)
+        if cap0 != cap1:
+            raise RuntimeError(
+                f"TP_SIZE=2 requires matching compute capability across both GPUs; "
+                f"got GPU 0 {names[0]!r} (SM {cap0[0]}.{cap0[1]}) and "
+                f"GPU 1 {names[1]!r} (SM {cap1[0]}.{cap1[1]}). "
+                "Set CUDA_VISIBLE_DEVICES to a homogeneous GPU pair."
+            )
 
         _pin_numa0_cores(rank=0)
         torch.cuda.set_device(0)
-        self.tp_ctx = TP2Context(rank=0, device_idx=0, peer_device_idx=1)
+        self.tp_ctx = TP2Context(rank=0, device_idx=0, peer_device_idx=1, transport=transport)
+        self.transport = transport
         set_tp_ctx(self.tp_ctx)
 
         self._lock = threading.RLock()
@@ -436,6 +462,7 @@ class TP2Coordinator:
         env_snap = {k: v for k, v in os.environ.items() if isinstance(v, str)}
         env_snap["TP_SIZE"] = "2"
         env_snap["TP_RANK"] = "1"
+        env_snap["TP2_TRANSPORT"] = transport
         self._proc = ctx.Process(
             target=_rank1_worker_main,
             args=(self._shm.name, child_conn, model_path, int(max_len), env_snap),
@@ -453,13 +480,14 @@ class TP2Coordinator:
                 os.environ["TP_RANK"] = prev_tp_rank
         child_conn.close()
 
-        # Exchange IPC handles BEFORE Rank 0 captures graphs
+        # Exchange IPC handles BEFORE Rank 0 captures graphs (Rank 0 sends first so
+        # mapped SHM path is ready before Rank 1 initializes its TP2Context).
+        self._parent_conn.send(("ipc_handle", self.tp_ctx.ipc_handle))
         tag, payload = self._parent_conn.recv()
         if tag != "ipc_handle":
             self.shutdown()
             raise RuntimeError(f"Rank 1 IPC handshake failed ({tag}): {payload}")
         self.tp_ctx.attach_peer(payload)
-        self._parent_conn.send(("ipc_handle", self.tp_ctx.ipc_handle))
 
         # Wait for Rank 1 weight load + graph capture completion
         tag, ready = self._parent_conn.recv()

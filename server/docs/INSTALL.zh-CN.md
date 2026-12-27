@@ -13,7 +13,7 @@
   </tr>
 </table>
 
-> 默认在同一台 Windows 电脑上运行游戏和 Client，通过 WSL2 运行 Server。以下命令均在 **WSL2 的 Ubuntu 终端**进入 `server/` 后执行；使用独立 Linux GPU 服务器时，直接在该服务器执行。
+> 默认在同一台 Windows 电脑上运行游戏和 Client，通过 WSL2（或独立 Linux GPU 服务器）运行 Server。RTX 40 系（SM89）与 RTX 50 系（SM120）显卡也支持**原生 Windows（`win_amd64`，无需编译 C++/CUDA 扩展）**直接运行——见下方[原生 Windows 安装与测试](#native-windows)。
 
 <a id="script-install"></a>
 
@@ -37,12 +37,12 @@ bash start.sh --idle-reset-secs 3600
 
 | 项目 | 要求 |
 |---|---|
-| 系统 | Linux `x86_64`；默认同机流程使用 WSL2 |
+| 系统 | Linux `x86_64`（含 WSL2），或 **Windows `x64`**（原生 `win_amd64` portable 路径） |
 | Python | 3.13 |
-| CUDA Toolkit | 13.0 / 13.3，含 `nvcc` |
-| 编译工具 | C++ 编译器、Python 头文件 |
-| GPU | NVIDIA RTX 5090（Blackwell SM120）/ H100（Hopper SM90）；目前仅在这两款显卡上完成适配与测试，其他型号不保证可用 |
-| 显存 | 默认 128K 上下文建议至少 16 GB，优先 24 GB |
+| CUDA Toolkit | Linux/WSL2：13.0 / 13.3（含 `nvcc`） · 原生 Windows：**无需安装**（官方 PyPI wheel 与 `triton-windows` 自带工具链） |
+| 编译工具 | Linux/WSL2：C++ 编译器、Python 头文件 · 原生 Windows：**无需安装**（零 C++/CUDA 扩展编译） |
+| GPU | NVIDIA RTX 50 系（Blackwell SM120）、H100（Hopper SM90），或 **RTX 40 系（Ada SM89）** |
+| 显存 | 默认 128K 上下文建议至少 16 GB（16 GB 显卡与游戏同跑时可设 `MAX_LEN=32768`），优先 24 GB |
 
 ```bash
 uname -sm
@@ -78,9 +78,11 @@ Windows 客户端使用 Windows Python；服务端的 Python 环境和 `.venv` �
 
 **后端与服务端显存**
 
-- **Blackwell SM120**：通过 `nvidia-cutlass-dsl` 使用原生 CuTeDSL FP8 TMA 分页 split-KV 预填充。
-- **Hopper SM90**：使用 `ATTENTION_BACKEND=fa3`，需要单独安装 `flash_attn_3`。其他 GPU 使用 FlashAttention-2（`ATTENTION_BACKEND=fa2`）。
-- **显存明细**：完整 128K 上下文下，稳态峰值显存约为 **13.6 GB**，包含 FP8 权重、分页 FP8 KV 缓存和 CUDA 图。启动时的一次性权重量化还需要额外空间，因此建议至少 16 GB、优先 24 GB 显存。
+- **Blackwell SM120**：通过 `nvidia-cutlass-dsl` 使用原生 CuTeDSL FP8 TMA 分页 split-KV 预填充（Linux 与原生 Windows 均可通过官方 PyPI wheel 开箱即用）。
+- **Ada SM89（RTX 40 系）及无 CuTeDSL 回退**：使用 GQA 打包的分页 FP8 split-KV Triton 预填充内核（`paged_kv.fused_prefill_attn_fp8_paged`），直接在 FP8 Tensor Core 上计算，无需将 KV gather/反量化为 BF16；同时在不支持 cuBLASLt 行级 FP8 缩放的环境中自动走融合 `fp8_epilogue_scale`。
+- **Hopper SM90**：使用 `ATTENTION_BACKEND=fa3`，需要单独安装 `flash_attn_3`。
+- **免编译便携后端（`ATTENTION_BACKEND=portable`）**：未安装 `flash_attn` 时（包括原生 Windows）自动选择，使用 PyTorch Flash/cuDNN SDPA + 调优 Triton FA2 + 支持 CUDA 图的 split-K `flash_attn_with_kvcache`（`sash/kernels/attention_portable.py`）与融合 Triton `causal_conv1d`（`sash/kernels/causal_conv1d_triton.py`）。
+- **显存明细**：完整 128K 上下文下，稳态峰值显存约为 **13.1–13.6 GB**，包含 FP8 权重、分页 FP8 KV 缓存和 CUDA 图。延迟加载 safetensors 避免一次性在内存驻留全部 BF16 权重，但启动量化阶段仍需一定显存余量，因此建议至少 16 GB（16 GB 显卡与游戏同跑建议设置 `MAX_LEN=32768`）、优先 24 GB 显存。
 - **BF16 KV 缓存**：设置 `KV_CACHE_DTYPE=bf16` 会使 KV 缓存占用加倍；128K 上下文下总峰值显存约为 **16.1 GB**。
 
 对应参数见[配置附录 G：KV 缓存与计算后端](CONFIGURATION.zh-CN.md#hardware)。
@@ -174,6 +176,101 @@ python -m sash.check_install --smoke
 >
 > 命令正常退出，输出包含 `"gpu_smoke": "passed"`。
 
+<a id="native-windows"></a>
+
+### 原生 Windows 安装与测试（`win_amd64`，RTX 40 系 SM89 / RTX 50 系 SM120）
+
+在 Windows 10/11（`x64`）上，可以直接在 **PowerShell** 中安装并运行 Server——**无需 WSL2、无需 Visual Studio / MSVC、无需安装系统级 CUDA Toolkit**，只需较新的 NVIDIA 显卡驱动与 Python 3.13（或 `uv`）。
+
+`pyproject.toml` 在 Windows 上会自动安装官方 `win_amd64` wheel（`triton-windows`、`nvidia-cutlass-dsl[cu13]`、`apache-tvm-ffi`、`cuda-bindings`）并跳过 `flash-attn` / `causal-conv1d`，运行时自动选择 `ATTENTION_BACKEND=portable` + `causal_conv1d_triton`：
+- **RTX 50 系（SM120）**：使用 `sm120_fmha` FP8 TMA 预填充 + `portable` ViT/MTP/conv1d。
+- **RTX 40 系（SM89，如 RTX 4090 / 4080）**：自动使用 `fused_prefill_attn_fp8_paged`（SM89 原生 FP8 Tensor Core 分页预填充）+ `portable` ViT/MTP/conv1d。
+
+已安装 `uv` 时，在 `server/` 目录下打开 PowerShell，运行以下命令，将 `<path-to-model>` 替换为模型权重目录。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -ModelPath "<path-to-model>"
+powershell -ExecutionPolicy Bypass -File .\start.ps1 -ServerHost 127.0.0.1 --idle-reset-secs 3600
+```
+
+安装脚本创建 `.venv-windows`，并在 GPU 自检成功后保存模型路径。启动时可用 `-ModelPath` 或 `MODEL_PATH` 覆盖。示例只监听本机。在可信局域网中，省略 `-ServerHost` 即可使用默认的 `0.0.0.0:8000`。如需手动安装，请按以下步骤操作。
+
+**1. 创建 Python 3.13 环境并安装依赖**（在 `server/` 目录的 PowerShell 中执行）：
+
+```powershell
+# 使用 pip（需已安装 Windows 版 Python 3.13）
+py -3.13 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install torch==2.12.0 torchvision==0.27.0 --index-url https://download.pytorch.org/whl/cu130
+python -m pip install -e .
+```
+
+或使用 [`uv`](https://docs.astral.sh/uv/getting-started/installation/)（缺少 Python 3.13 时会自动下载）：
+
+```powershell
+uv venv --python 3.13 .venv
+uv pip install --python .\.venv\Scripts\python.exe -e . `
+  --extra-index-url https://download.pytorch.org/whl/cu130 `
+  --index-strategy unsafe-best-match
+.\.venv\Scripts\Activate.ps1
+```
+
+> **提示（如果 C 盘剩余空间紧张）：** 安装和启动前可将临时文件与内核/模型缓存重定向到其他盘（如 `E:`）：
+> ```powershell
+> $env:TEMP="E:\lumine2-cache\tmp"; $env:TMP="E:\lumine2-cache\tmp"
+> $env:TRITON_CACHE_DIR="E:\lumine2-cache\triton"
+> $env:XDG_CACHE_HOME="E:\lumine2-cache\xdg"
+> $env:HF_HOME="E:\lumine2-cache\hf"
+> ```
+
+**2. 检查 GPU 内核（无需模型权重）：**
+
+```powershell
+python -m sash.check_install --smoke
+```
+
+正常输出包含 `"attention_backend": "portable"`、`"gpu_smoke": "passed"`，以及 `"sm120_fmha_smoke": "passed"`（RTX 50 系）或 `"paged_fp8_triton_prefill_smoke": "passed"`（RTX 40 系 SM89）。
+
+在原生 Windows 上运行内核与配置单元测试：
+
+```powershell
+python -m unittest tests.test_portable_kernels tests.test_paged_kv tests.test_config tests.test_kv_backend_bf16 tests.test_triton_jit_guard -v
+```
+
+**3. 在 Windows 上直接启动服务：**
+
+```powershell
+$env:MODEL_PATH = "<path-to-model>"
+# 16 GB 显卡与游戏同跑时，建议同时设置：$env:MAX_LEN = "32768"
+python -m sash.server --port 8000 --idle-reset-secs 3600
+```
+
+首次启动会编译并缓存 Triton（以及 SM120 上的 CuTeDSL）内核到磁盘（约 45–65 秒），后续启动从磁盘缓存加载仅需约 12–15 秒。另开 PowerShell 执行 `curl.exe --fail http://127.0.0.1:8000/health` 验证，随后按常规启动 Client 即可。
+
+如需验证完整模型在预热后的零 Triton JIT 行为：
+
+```powershell
+$env:MODEL_PATH = "<path-to-model>"
+$env:STRICT_NO_POST_WARMUP_JIT = "1"
+python -m sash.check_install --verify-warmup
+```
+
+#### 在多 GPU Windows 主机上选择推理显卡
+
+如果一张显卡运行游戏，另一张显卡负责单卡推理，请在运行 Server 的 PowerShell 中通过 UUID 选择推理显卡。安装阶段需要运行 GPU 冒烟测试时，使用相同的选择。
+
+```powershell
+nvidia-smi --query-gpu=index,name,uuid --format=csv
+$env:CUDA_VISIBLE_DEVICES = Read-Host 'Inference GPU UUID (GPU-...)'
+$env:TP_SIZE = '1'
+python -m sash.server --host 127.0.0.1 --port 8000 --idle-reset-secs 3600
+```
+
+使用已安装的 Server 环境，并按上文设置 `MODEL_PATH`。指定显卡在 Server 进程内映射为 CUDA 设备 0。通过 `/health` 的 `gpu` 和 `gpu_uuid` 确认推理设备。
+
+Windows Client 负责采集游戏画面和发送键鼠输入。可在 **设置 → 系统 → 屏幕 → 显卡** 中为游戏可执行文件选择渲染显卡。游戏提供独立显卡设置或启动参数时，按需使用，并通过游戏的渲染日志或任务管理器的 **GPU 引擎** 列确认实际设备。
+
 <a id="installer-notes"></a>
 
 <details>
@@ -184,6 +281,17 @@ python -m sash.check_install --smoke
 模型必须已下载完整；省略 `--model-path` 时优先使用已保存路径，否则交互询问。路径与 CUDA 位置保存在本机 `.install-cache/launch.env`，不进入版本控制。安装脚本完成后退出，之后使用 `bash start.sh --idle-reset-secs 3600` 启动服务。
 
 若已有 CUDA Toolkit，可用 `CUDA_HOME=/usr/local/cuda-13.3 bash install.sh` 选择它。环境不符或依赖失败时脚本立即停止；修复后可以重新执行，不会删除已有环境。
+
+主机上有多张 NVIDIA 显卡时，请在运行安装脚本和每次启动前通过 UUID 选择推理显卡，使内核检查和 Server 使用同一张卡：
+
+```bash
+nvidia-smi --query-gpu=index,name,uuid,compute_cap,memory.total --format=csv
+export CUDA_VISIBLE_DEVICES=GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx   # 推理显卡的 UUID
+bash install.sh --model-path /path/to/model
+bash start.sh --idle-reset-secs 3600
+```
+
+请使用 UUID 而不是编号：`nvidia-smi` 按 PCI 总线顺序列出显卡，而 CUDA 默认把最快的显卡排在最前，同一张卡因此可能有两个不同的编号。指定显卡在 Server 进程内映射为 CUDA 设备 0；启动日志以及 `/health` 的 `gpu` 和 `gpu_uuid` 字段会给出实际使用的显卡。未指定时，安装脚本和 Server 使用 CUDA 设备 0。
 
 引导工具参考 [uv 安装说明](https://docs.astral.sh/uv/getting-started/installation/)与 [NVIDIA CUDA 安装说明](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/)。
 
@@ -198,20 +306,20 @@ python -m sash.check_install --smoke
 
 **后端选择**
 
-`sash/config.py` 在 Hopper SM90 上默认选择 `ATTENTION_BACKEND=fa3`，在 SM120 和其他 GPU 上选择 `ATTENTION_BACKEND=fa2`。`sash/kernels/attention_backend.py` 不会在后端不可用时静默切换；Hopper 的 `flash_attn_3` 需按上面的命令单独安装。
+`sash/config.py` 在 Hopper SM90 上默认选择 `ATTENTION_BACKEND=fa3`，已安装 `flash_attn` 时在其他 GPU 上选择 `ATTENTION_BACKEND=fa2`，未安装 `flash_attn` 时（如原生 Windows）自动选择 `ATTENTION_BACKEND=portable`。`sash/kernels/attention_backend.py` 不会在显式指定的后端不可用时静默切换；Hopper 的 `flash_attn_3` 需按上面的命令单独安装。
 
 后端与内核开关见[配置附录 G](CONFIGURATION.zh-CN.md#hardware)。
 
 **GPU 检查**
 
-`--smoke` 需要 GPU，但不加载模型权重。在 SM120 上，会测试 `sash/kernels/sm120_fmha.py` 中的 `sm120_fmha_fp8_paged_prefill`，以及 `paged_kv.merge_split_kv` 和 `paged_kv.fused_decode_attn_fp8_paged`；其他 GPU 会跳过 `sm120_fmha` 检查。
+`--smoke` 需要 GPU，但不加载模型权重。在已安装 CuTeDSL 的 SM120 上，会测试 `sash/kernels/sm120_fmha.py` 中的 `sm120_fmha_fp8_paged_prefill`，以及 `paged_kv.merge_split_kv` 和 `paged_kv.fused_decode_attn_fp8_paged`；在 SM89（RTX 40 系）或未安装 CuTeDSL 时，会测试 `paged_kv.fused_prefill_attn_fp8_paged`（Triton 分页 FP8 预填充）与 `paged_kv.fused_decode_attn_fp8_paged`。
 
 **仅检查导入**
 
-构建环境没有 GPU 时，可先使用 `--imports-only` 检查依赖导入；此检查不代替 GPU 冒烟测试。显式指定已安装的后端（`fa2` 或 `fa3`）：
+构建环境没有 GPU 时，可先使用 `--imports-only` 检查依赖导入；此检查不代替 GPU 冒烟测试。显式指定已安装的后端（`fa2`、`fa3` 或 `portable`）：
 
 ```bash
-ATTENTION_BACKEND=fa2 python -m sash.check_install --imports-only
+ATTENTION_BACKEND=portable python -m sash.check_install --imports-only
 ```
 
 </details>
@@ -409,8 +517,8 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 \
 
 | 步骤 | 问题 | 建议处理 |
 |:---:|---|---|
-| [02](#step-2) | 找不到 `nvcc` 或编译失败 | 确认安装的是 CUDA Toolkit，且 `nvcc`、C++ 编译器和 Python 头文件可用 |
+| [02](#step-2) | 找不到 `nvcc` 或编译失败 | Linux/WSL2 下确认已安装 CUDA Toolkit、`nvcc`、C++ 编译器和 Python 头文件；原生 Windows 请按[免编译 Windows 路径](#native-windows)执行 `pip install -e .`（不要加 `--no-build-isolation`） |
 | [02](#step-2) | 找不到 `flash_attn_interface` | Hopper 需完成上面的 FA3 安装，并使用同一个 Python 环境 |
-| [02](#step-2) | 没有可见的 CUDA GPU | 检查 `nvidia-smi`、CUDA 版 PyTorch，以及 `CUDA_VISIBLE_DEVICES` 是否屏蔽了 GPU |
-| [04](#step-4) | 显存不足 | 先释放 GPU 显存；可尝试 `MAX_LEN=32768 bash start.sh --port 8000` 缩小上下文容量 |
+| [02](#step-2) | 没有可见的 CUDA GPU | 检查 `nvidia-smi`、CUDA 版 PyTorch（`+cu130`），以及 `CUDA_VISIBLE_DEVICES` 是否屏蔽了 GPU |
+| [04](#step-4) | 显存不足 | 先释放 GPU 显存；可尝试 `MAX_LEN=32768 bash start.sh --port 8000`（Windows 下 `$env:MAX_LEN="32768"`）缩小上下文容量 |
 | [05](#step-5) | 连接失败 | 确认第 4 步已出现监听提示、服务仍在运行，且端口一致 |

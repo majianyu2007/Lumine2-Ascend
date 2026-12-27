@@ -1235,8 +1235,19 @@ def fused_add_bias_(x: torch.Tensor, y: torch.Tensor, bias: torch.Tensor):
 # For N=4096, BLOCK_N=32, SPLIT_K=8 → 1024 CTAs → fully saturates 170 SMs.
 # x [M, K] (~16 KB for M=2, K=4096) fits in L2 and reuses across all CTAs.
 
-@triton.autotune(
-    configs=[
+_FP8W_AUTOTUNE_CONFIGS = (
+    [
+        # AMD ROCm (RDNA3 / 64 KB LDS): cap num_stages<=2 so LDS stays within 64 KB.
+        triton.Config({'BLOCK_N': 16,  'BLOCK_K': 128, 'num_stages': 2}, num_warps=2),
+        triton.Config({'BLOCK_N': 32,  'BLOCK_K': 128, 'num_stages': 2}, num_warps=4),
+        triton.Config({'BLOCK_N': 32,  'BLOCK_K':  64, 'num_stages': 2}, num_warps=4),
+        triton.Config({'BLOCK_N': 64,  'BLOCK_K': 128, 'num_stages': 2}, num_warps=4),
+        triton.Config({'BLOCK_N': 64,  'BLOCK_K':  64, 'num_stages': 2}, num_warps=4),
+        triton.Config({'BLOCK_N': 128, 'BLOCK_K': 128, 'num_stages': 2}, num_warps=8),
+        triton.Config({'BLOCK_N': 128, 'BLOCK_K':  64, 'num_stages': 2}, num_warps=8),
+    ]
+    if getattr(torch.version, "hip", None) is not None
+    else [
         # Small BLOCK_N → more CTAs → SM saturation for small N (e.g. N=4096)
         # BLOCK_N=16, N=4096 → 256 CTAs on 170 SMs → ~150% utilisation → near-peak BW
         triton.Config({'BLOCK_N': 16,  'BLOCK_K': 128, 'num_stages': 3}, num_warps=2),
@@ -1248,7 +1259,12 @@ def fused_add_bias_(x: torch.Tensor, y: torch.Tensor, bias: torch.Tensor):
         triton.Config({'BLOCK_N': 128, 'BLOCK_K': 128, 'num_stages': 3}, num_warps=8),
         triton.Config({'BLOCK_N': 128, 'BLOCK_K':  64, 'num_stages': 4}, num_warps=8),
         triton.Config({'BLOCK_N': 256, 'BLOCK_K': 128, 'num_stages': 3}, num_warps=8),
-    ],
+    ]
+)
+
+
+@triton.autotune(
+    configs=_FP8W_AUTOTUNE_CONFIGS,
     key=['M', 'N', 'K'],
 )
 @triton.jit

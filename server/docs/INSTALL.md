@@ -13,7 +13,7 @@
   </tr>
 </table>
 
-> By default, the game and Client run on Windows, with Server in WSL2 on the same PC. Run these commands from `server/` in the **WSL2 Ubuntu terminal**. For a separate Linux GPU server, run them directly on that host.
+> By default, the game and Client run on Windows, with Server in WSL2 on the same PC (or on a separate Linux GPU host). Native Windows (`win_amd64`, zero C++ build) is also supported on RTX 40-series (SM89) and RTX 50-series (SM120) GPUs — see [Native Windows installation](#native-windows) below.
 
 <a id="script-install"></a>
 
@@ -37,12 +37,12 @@ bash start.sh --idle-reset-secs 3600
 
 | Item | Requirement |
 |---|---|
-| OS | Linux `x86_64`; the default same-PC setup uses WSL2 |
+| OS | Linux `x86_64` (including WSL2) or **Windows `x64`** (native `win_amd64` portable path) |
 | Python | 3.13 |
-| CUDA Toolkit | 13.0 / 13.3, including `nvcc` |
-| Build tools | C++ compiler and Python headers |
-| GPU | NVIDIA RTX 5090 (Blackwell SM120) / H100 (Hopper SM90); only these two have been adapted and tested, other GPUs are not guaranteed |
-| VRAM | At least 16 GB recommended for the default 128K context; prefer 24 GB |
+| CUDA Toolkit | Linux/WSL2: 13.0 / 13.3, including `nvcc` · Native Windows: **not required** (official PyPI wheels + `triton-windows` bundle the toolchain) |
+| Build tools | Linux/WSL2: C++ compiler and Python headers · Native Windows: **not required** (zero C++/CUDA extensions compiled) |
+| GPU | NVIDIA RTX 50-series (Blackwell SM120), H100 (Hopper SM90), or **RTX 40-series (Ada SM89)** |
+| VRAM | At least 16 GB recommended for the default 128K context (reduce `MAX_LEN=32768` on 16 GB cards sharing VRAM with a game); prefer 24 GB |
 
 ```bash
 uname -sm
@@ -78,9 +78,11 @@ On one PC, the game and inference share the GPU, VRAM and system resources. The 
 
 **Backends and server memory**
 
-- **Blackwell SM120**: Uses native CuTeDSL FP8 TMA paged split-KV prefill through `nvidia-cutlass-dsl`.
-- **Hopper SM90**: Uses `ATTENTION_BACKEND=fa3`, with `flash_attn_3` installed separately. Other GPUs use FlashAttention-2 (`ATTENTION_BACKEND=fa2`).
-- **Memory breakdown**: Steady-state peak VRAM at full 128K context is approximately **13.6 GB**, including FP8 weights, paged FP8 KV pools and CUDA graphs. One-time weight quantization at startup needs additional room, hence the recommendation of at least 16 GB, preferably 24 GB.
+- **Blackwell SM120**: Uses native CuTeDSL FP8 TMA paged split-KV prefill through `nvidia-cutlass-dsl` (supported on both Linux and native Windows via official PyPI wheels).
+- **Ada SM89 (RTX 40-series) & no-CuTeDSL fallback**: Uses the GQA-packed paged-FP8 split-KV Triton prefill kernel (`paged_kv.fused_prefill_attn_fp8_paged`) directly on FP8 Tensor Cores with zero BF16 KV gather, plus fused FP8 epilogue scaling where cuBLASLt row-wise FP8 is unavailable.
+- **Hopper SM90**: Uses `ATTENTION_BACKEND=fa3`, with `flash_attn_3` installed separately.
+- **Portable zero-build backend (`ATTENTION_BACKEND=portable`)**: Automatically selected when `flash_attn` is absent (including native Windows). Uses PyTorch Flash/cuDNN SDPA + tuned Triton FA2 + CUDA-graph-safe split-K `flash_attn_with_kvcache` (`sash/kernels/attention_portable.py`) and fused Triton `causal_conv1d` (`sash/kernels/causal_conv1d_triton.py`).
+- **Memory breakdown**: Steady-state peak VRAM at full 128K context is approximately **13.1–13.6 GB**, including FP8 weights, paged FP8 KV pools and CUDA graphs. Lazy safetensors loading avoids holding all BF16 weights in host RAM at once; one-time weight quantization at startup still needs VRAM headroom, hence the recommendation of at least 16 GB (use `MAX_LEN=32768` when sharing a 16 GB card with a game), preferably 24 GB.
 - **BF16 KV cache**: `KV_CACHE_DTYPE=bf16` doubles KV cache memory; total peak VRAM at 128K is approximately **16.1 GB**.
 
 Related settings are in [appendix G: KV cache and compute backends](CONFIGURATION.md#hardware).
@@ -174,6 +176,101 @@ python -m sash.check_install --smoke
 >
 > The command exits successfully and its output includes `"gpu_smoke": "passed"`.
 
+<a id="native-windows"></a>
+
+### Native Windows (`win_amd64`, RTX 40-series SM89 & RTX 50-series SM120)
+
+On Windows 10/11 (`x64`), you can install and run Server directly in **PowerShell** with **no WSL2, no Visual Studio / MSVC, and no system CUDA Toolkit** — only an up-to-date NVIDIA GPU driver and Python 3.13 (or `uv`).
+
+`pyproject.toml` automatically uses official `win_amd64` wheels (`triton-windows`, `nvidia-cutlass-dsl[cu13]`, `apache-tvm-ffi`, `cuda-bindings`) and skips `flash-attn` / `causal-conv1d`, selecting `ATTENTION_BACKEND=portable` + `causal_conv1d_triton` automatically:
+- **RTX 50-series (SM120):** Uses `sm120_fmha` FP8 TMA prefill + `portable` ViT/MTP/conv1d.
+- **RTX 40-series (SM89, e.g. RTX 4090 / 4080):** Uses `fused_prefill_attn_fp8_paged` (native SM89 FP8 Tensor Core paged prefill) + `portable` ViT/MTP/conv1d.
+
+With `uv` installed, run these commands from `server/` in PowerShell. Replace `<path-to-model>` with your checkpoint directory.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1 -ModelPath "<path-to-model>"
+powershell -ExecutionPolicy Bypass -File .\start.ps1 -ServerHost 127.0.0.1 --idle-reset-secs 3600
+```
+
+The installer creates `.venv-windows`, runs the GPU smoke test, and saves the model path on success. Override it with `-ModelPath` or `MODEL_PATH`. The example listens on localhost. For a trusted LAN, omit `-ServerHost` to use the default `0.0.0.0:8000`. For manual installation, follow the steps below.
+
+**1. Create a Python 3.13 environment and install dependencies** (run in PowerShell from `server/`):
+
+```powershell
+# Using pip (Python 3.13 installed on Windows)
+py -3.13 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+python -m pip install torch==2.12.0 torchvision==0.27.0 --index-url https://download.pytorch.org/whl/cu130
+python -m pip install -e .
+```
+
+Or with [`uv`](https://docs.astral.sh/uv/getting-started/installation/) (downloads Python 3.13 automatically if missing):
+
+```powershell
+uv venv --python 3.13 .venv
+uv pip install --python .\.venv\Scripts\python.exe -e . `
+  --extra-index-url https://download.pytorch.org/whl/cu130 `
+  --index-strategy unsafe-best-match
+.\.venv\Scripts\Activate.ps1
+```
+
+> **Tip (if `C:` has limited free space):** Redirect temp and kernel/model caches to another drive (e.g. `E:`) before installing or launching:
+> ```powershell
+> $env:TEMP="E:\lumine2-cache\tmp"; $env:TMP="E:\lumine2-cache\tmp"
+> $env:TRITON_CACHE_DIR="E:\lumine2-cache\triton"
+> $env:XDG_CACHE_HOME="E:\lumine2-cache\xdg"
+> $env:HF_HOME="E:\lumine2-cache\hf"
+> ```
+
+**2. Verify GPU kernels (no model weights required):**
+
+```powershell
+python -m sash.check_install --smoke
+```
+
+Expected output includes `"attention_backend": "portable"`, `"gpu_smoke": "passed"`, and either `"sm120_fmha_smoke": "passed"` (RTX 50-series) or `"paged_fp8_triton_prefill_smoke": "passed"` (RTX 40-series SM89).
+
+To run the kernel & config unit tests natively on Windows:
+
+```powershell
+python -m unittest tests.test_portable_kernels tests.test_paged_kv tests.test_config tests.test_kv_backend_bf16 tests.test_triton_jit_guard -v
+```
+
+**3. Start Server directly on Windows:**
+
+```powershell
+$env:MODEL_PATH = "<path-to-model>"
+# On 16 GB GPUs sharing VRAM with a game, also set: $env:MAX_LEN = "32768"
+python -m sash.server --port 8000 --idle-reset-secs 3600
+```
+
+First launch compiles and caches Triton (and on SM120, CuTeDSL) kernels to disk (~45–65 s); subsequent launches reload from cache in ~12–15 s. Verify with `curl.exe --fail http://127.0.0.1:8000/health` in another PowerShell window, then run Client as usual.
+
+To verify zero post-warmup Triton JIT specializations against your model checkpoint:
+
+```powershell
+$env:MODEL_PATH = "<path-to-model>"
+$env:STRICT_NO_POST_WARMUP_JIT = "1"
+python -m sash.check_install --verify-warmup
+```
+
+#### Choose an inference GPU on a multi-GPU Windows PC
+
+To run the game on one GPU and single-GPU inference on another, select the inference GPU by UUID in the PowerShell that runs the server. Apply the same selection before any installation smoke test.
+
+```powershell
+nvidia-smi --query-gpu=index,name,uuid --format=csv
+$env:CUDA_VISIBLE_DEVICES = Read-Host 'Inference GPU UUID (GPU-...)'
+$env:TP_SIZE = '1'
+python -m sash.server --host 127.0.0.1 --port 8000 --idle-reset-secs 3600
+```
+
+Use the installed server environment and set `MODEL_PATH` as above. The selected GPU becomes CUDA device 0 inside the server. Compare the `gpu` and `gpu_uuid` fields in `/health` with the intended device.
+
+The Windows client captures the game window or display and sends input. Set the game's rendering adapter in **Settings → System → Display → Graphics** for the game executable. If the game provides its own adapter setting or launcher option, use it as needed. Verify the actual renderer in the game's graphics log or in Task Manager's **GPU engine** column.
+
 <a id="installer-notes"></a>
 
 <details>
@@ -184,6 +281,17 @@ The script checks the NVIDIA GPU, installs build tools and a missing CUDA Toolki
 Download the complete checkpoint first. Without `--model-path`, the installer uses a saved path or asks interactively. Model and CUDA paths are saved locally in `.install-cache/launch.env`, excluded from version control. The installer exits when setup is complete. Start Server separately with `bash start.sh --idle-reset-secs 3600`.
 
 Select an existing CUDA Toolkit with `CUDA_HOME=/usr/local/cuda-13.3 bash install.sh`. An incompatible environment or dependency failure stops the installer immediately. Fix the issue and rerun; existing environments are not deleted.
+
+On a host with more than one NVIDIA GPU, select the inference GPU by UUID before the installer and before every start, so that the kernel checks and the server use the same card:
+
+```bash
+nvidia-smi --query-gpu=index,name,uuid,compute_cap,memory.total --format=csv
+export CUDA_VISIBLE_DEVICES=GPU-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx   # the inference GPU's UUID
+bash install.sh --model-path /path/to/model
+bash start.sh --idle-reset-secs 3600
+```
+
+Use the UUID, not an index: `nvidia-smi` lists GPUs in PCI bus order, while CUDA puts the fastest GPU first by default, so the same card can have two different numbers. The selected GPU becomes CUDA device 0 inside the server; the startup log and the `gpu` and `gpu_uuid` fields of `/health` name the card in use. Without a selection, the installer and the server use CUDA device 0.
 
 Bootstrap references: [uv installation](https://docs.astral.sh/uv/getting-started/installation/) and [NVIDIA CUDA installation](https://docs.nvidia.com/cuda/cuda-installation-guide-linux/).
 
@@ -198,20 +306,20 @@ Bootstrap references: [uv installation](https://docs.astral.sh/uv/getting-starte
 
 **Backend selection**
 
-`sash/config.py` defaults to `ATTENTION_BACKEND=fa3` on Hopper SM90 and `ATTENTION_BACKEND=fa2` on SM120 and other GPUs. `sash/kernels/attention_backend.py` never silently falls back when a backend is unavailable; install Hopper's `flash_attn_3` separately with the command above.
+`sash/config.py` defaults to `ATTENTION_BACKEND=fa3` on Hopper SM90, `ATTENTION_BACKEND=fa2` on other GPUs when `flash_attn` is installed, and `ATTENTION_BACKEND=portable` automatically when `flash_attn` is absent (such as on native Windows). `sash/kernels/attention_backend.py` never silently falls back when an explicitly selected backend is unavailable; install Hopper's `flash_attn_3` separately with the command above.
 
 See [appendix G](CONFIGURATION.md#hardware) for backend and kernel switches.
 
 **GPU checks**
 
-`--smoke` requires a GPU but does not load model weights. On SM120, it exercises `sm120_fmha_fp8_paged_prefill` in `sash/kernels/sm120_fmha.py`, plus `paged_kv.merge_split_kv` and `paged_kv.fused_decode_attn_fp8_paged`. On other GPUs, the `sm120_fmha` checks are skipped.
+`--smoke` requires a GPU but does not load model weights. On SM120 with CuTeDSL installed, it exercises `sm120_fmha_fp8_paged_prefill` in `sash/kernels/sm120_fmha.py`, plus `paged_kv.merge_split_kv` and `paged_kv.fused_decode_attn_fp8_paged`. On SM89 (RTX 40-series) or when CuTeDSL is absent, it exercises `paged_kv.fused_prefill_attn_fp8_paged` (Triton FP8 paged prefill) plus `paged_kv.fused_decode_attn_fp8_paged`.
 
 **Import-only check**
 
-In a build environment without a GPU, use `--imports-only` to check dependency imports. This does not replace the GPU smoke test. Explicitly select an installed backend (`fa2` or `fa3`):
+In a build environment without a GPU, use `--imports-only` to check dependency imports. This does not replace the GPU smoke test. Explicitly select an installed backend (`fa2`, `fa3`, or `portable`):
 
 ```bash
-ATTENTION_BACKEND=fa2 python -m sash.check_install --imports-only
+ATTENTION_BACKEND=portable python -m sash.check_install --imports-only
 ```
 
 </details>
@@ -409,8 +517,8 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 \
 
 | Step | Problem | What to check |
 |:---:|---|---|
-| [02](#step-2) | missing `nvcc` or a build failure | Check that CUDA Toolkit, `nvcc`, a C++ compiler and Python headers are installed and available |
+| [02](#step-2) | missing `nvcc` or a build failure | On Linux/WSL2, check that CUDA Toolkit, `nvcc`, a C++ compiler and Python headers are installed; on native Windows, use the [zero-build Windows path](#native-windows) (`pip install -e .` without `--no-build-isolation`) |
 | [02](#step-2) | missing `flash_attn_interface` | Complete the Hopper FA3 installation above, using the same Python environment |
-| [02](#step-2) | no visible CUDA GPU | Check `nvidia-smi`, the CUDA build of PyTorch, and whether `CUDA_VISIBLE_DEVICES` hides the GPU |
-| [04](#step-4) | out of GPU memory | Free GPU memory first; try `MAX_LEN=32768 bash start.sh --port 8000` to reduce context capacity |
+| [02](#step-2) | no visible CUDA GPU | Check `nvidia-smi`, the CUDA build of PyTorch (`+cu130`), and whether `CUDA_VISIBLE_DEVICES` hides the GPU |
+| [04](#step-4) | out of GPU memory | Free GPU memory first; try `MAX_LEN=32768 bash start.sh --port 8000` (or `$env:MAX_LEN="32768"` on Windows) to reduce context capacity |
 | [05](#step-5) | connection failure | Check that step 4 reached the listening message, the server is still running and the port matches |

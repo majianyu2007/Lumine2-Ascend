@@ -4,6 +4,7 @@ __pycache__/
 *.jsonl
 logs/
 .venv/
+.venv-windows/
 .install-cache/
 build/
 dist/

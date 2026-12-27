@@ -58,7 +58,8 @@ class ArchProfileTests(unittest.TestCase):
         self.assertFalse(prof.fused_fp8_decode)
         self.assertFalse(prof.vit_fp8_opt)
 
-        backend = make_kv_backend(prof, q_heads=16, kv_heads=4, head_dim=256, dtype=torch.bfloat16)
+        with patch("sash.kernels.sm120_fmha.is_available", return_value=True):
+            backend = make_kv_backend(prof, q_heads=16, kv_heads=4, head_dim=256, dtype=torch.bfloat16)
         self.assertIsInstance(backend, PagedFP8Backend)
         self.assertEqual(backend.kind, "paged_fp8")
         self.assertEqual(backend.kv_dtype_name, "paged_fp8")
@@ -103,6 +104,12 @@ class ArchProfileTests(unittest.TestCase):
         self.assertEqual(prof.draft_block_h, 128)
         self.assertFalse(prof.draft_use_fp16)
 
+    def test_sm120_tp2_enables_unified_decode_graph_by_default(self):
+        prof = ap.resolve_arch_profile((12, 0), sm_count=36, kv_heads=2, env={"TP_SIZE": "2"})
+        self.assertEqual(prof.tp_size, 2)
+        self.assertTrue(prof.unified_decode_graph)
+        self.assertEqual(prof.decode_nsplit, 32)
+
     def test_env_flags_disable_sm90_defaults(self):
         off = {
             "UNIFIED_DECODE_GRAPH": "0",
@@ -137,6 +144,7 @@ class ArchProfileTests(unittest.TestCase):
             prof.use_fast_accum = False  # type: ignore[misc]
 
         with (
+            patch.object(ap, "is_rocm_gpu", return_value=False),
             patch.object(ap, "get_device_capability_cached", return_value=(12, 0)),
             patch.object(ap, "get_sm_count_cached", return_value=170),
             patch.dict("os.environ", {"VIT_FP8_OPT": "1"}, clear=False),
@@ -145,6 +153,44 @@ class ArchProfileTests(unittest.TestCase):
             self.assertEqual(p120.arch_name, "sm120")
             self.assertTrue(p120.vit_fp8_opt)
             self.assertEqual(p120.vit_attn_mode, "fa_varlen")
+
+    def test_rocm_rdna3_and_cdna3_defaults(self):
+        for cap in ((11, 0), (9, 4), (9, 0)):
+            with self.subTest(cap=cap):
+                prof = ap.resolve_arch_profile(cap, sm_count=48, kv_heads=4, env={}, is_rocm=True)
+                self.assertEqual(prof.arch_name, "rocm")
+                self.assertTrue(prof.is_rocm)
+                self.assertFalse(prof.is_sm90)
+                self.assertFalse(prof.is_sm120)
+                self.assertFalse(prof.supports_fp8_mm)
+                self.assertFalse(prof.use_fast_accum)
+                self.assertEqual(prof.kv_backend_kind, "paged_fp8")
+                self.assertFalse(prof.unified_decode_graph)
+                self.assertFalse(prof.fused_fp8_decode)
+                self.assertFalse(prof.vit_fp8_opt)
+                backend = make_kv_backend(prof, q_heads=16, kv_heads=4, head_dim=256, dtype=torch.bfloat16)
+                self.assertIsInstance(backend, PagedFP8Backend)
+                self.assertFalse(backend.uses_sm120_prefill)
+                self.assertTrue(backend.uses_triton_fp8_prefill)
+                self.assertFalse(backend.triton_prefill_use_fp8_dot)
+
+    def test_rocm_get_arch_profile_uses_runtime_fp8_probe(self):
+        for probed in (False, True):
+            with (
+                self.subTest(probed=probed),
+                patch.object(ap, "is_rocm_gpu", return_value=True),
+                patch.object(ap, "get_device_capability_cached", return_value=(9, 4)),
+                patch.object(ap, "get_sm_count_cached", return_value=304),
+                patch.object(ap, "probe_fp8_mm_supported", return_value=probed),
+            ):
+                prof = ap.get_arch_profile("cuda:0")
+                self.assertTrue(prof.is_rocm)
+                self.assertFalse(prof.is_sm90)
+                self.assertEqual(prof.supports_fp8_mm, probed)
+                backend = make_kv_backend(prof, q_heads=16, kv_heads=4, head_dim=256, dtype=torch.bfloat16)
+                self.assertIsInstance(backend, PagedFP8Backend)
+                self.assertTrue(backend.uses_triton_fp8_prefill)
+                self.assertEqual(backend.triton_prefill_use_fp8_dot, probed)
 
 
 if __name__ == "__main__":

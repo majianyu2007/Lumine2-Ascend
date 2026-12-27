@@ -7,22 +7,24 @@
 
 <a id="deployment"></a>
 
-**运行环境：** Linux / WSL2 · Python 3.13 · CUDA 13.0 / 13.3 · NVIDIA RTX 5090（SM120）/ H100（SM90），其他型号不保证可用。
+**运行环境：** Linux / WSL2 或 **原生 Windows（`win_amd64`，免编译）** · Python 3.13 · NVIDIA RTX 50 系（SM120）/ H100（SM90）/ **RTX 40 系（SM89）**。
 
 <details>
-<summary>部署说明：同机 WSL2 与独立 Linux 服务器</summary>
+<summary>部署说明：原生 Windows、同机 WSL2 与独立 Linux 服务器</summary>
 
-### 为什么 Server 使用 Linux 环境？
+### 原生 Windows 与 WSL2 / Linux
 
-Server 的推理加速依赖 PyTorch / CUDA、FlashAttention、Triton 和自定义 CUDA 扩展，当前安装流程面向 Linux。这些组件的支持情况决定了环境选择：[Triton 官方支持平台](https://github.com/triton-lang/triton#compatibility)列出 Linux；[FlashAttention 安装说明](https://github.com/Dao-AILab/flash-attention#installation-and-features)也以 Linux 为要求，并注明 Windows 编译仍需更多测试。因此，我们推荐在 Linux 环境中安装 Server，以使用项目的优化内核；原生 Windows 服务端尚未验证。
+Server 既可在 **Linux / WSL2** 中配合编译版 FlashAttention / `causal-conv1d` 运行，也支持**原生 Windows（`win_amd64`）免编译运行**——通过 `ATTENTION_BACKEND=portable` + `causal_conv1d_triton` 及官方 PyPI wheel（`triton-windows`、`nvidia-cutlass-dsl[cu13]`），无需安装 Visual Studio 或系统 CUDA Toolkit：
+- **RTX 50 系（SM120）**：在原生 Windows 上直接使用 `sm120_fmha` FP8 TMA 预填充，满 128K 上下文性能接近 Linux。
+- **RTX 40 系（SM89）**：自动使用 GQA 打包的分页 FP8 split-KV Triton 预填充内核（`fused_prefill_attn_fp8_paged`），直接在 FP8 Tensor Core 上执行。
 
-### 同一台 Windows 电脑：推荐 WSL2
+PowerShell 一键安装与测试命令见[原生 Windows 安装与测试](docs/INSTALL.zh-CN.md#native-windows)。
 
-以 **RTX 5090 Windows 笔记本或台式机**为例，游戏和 Client 直接在 Windows 中运行，Server 在 WSL2 中运行。[WSL2（适用于 Linux 的 Windows 子系统）](https://learn.microsoft.com/en-us/windows/wsl/about)通过轻量虚拟机运行真正的 Linux 内核，安装 Ubuntu 等发行版后，就能在这台 Windows 电脑上打开 Linux 终端，无需额外的 Linux 电脑或双系统切换。
+### 同一台 Windows 电脑：原生 Windows 或 WSL2
 
-Server 通过 [CUDA on WSL](https://docs.nvidia.com/cuda/wsl-user-guide/index.html) 使用本机 NVIDIA GPU：显卡驱动安装在 Windows，Linux 版 CUDA Toolkit 与服务端 Python 环境安装在 WSL2。Windows 侧的 Client 使用自己的 Python 环境，通过 `http://localhost:8000` 连接 Server。
+在 **RTX 5090 / 4090 Windows 笔记本或台式机**上，你可以直接在 Windows 中运行 Server（[原生 Windows 指南](docs/INSTALL.zh-CN.md#native-windows)），或在 WSL2 中运行 Server；两种方式下 Client 均通过 `http://localhost:8000` 连接 Server。
 
-推荐 WSL2 是为了兼容 Linux 推理依赖并使用 GPU 优化内核；实际性能仍取决于 GPU、可用显存和游戏负载。同机运行时，游戏与模型共享 GPU 资源，需按[环境与显存说明](docs/INSTALL.zh-CN.md#step-1)配置上下文容量。
+同机运行时，游戏与模型共享 GPU 资源，需按[环境与显存说明](docs/INSTALL.zh-CN.md#step-1)配置上下文容量。
 
 ### Windows 客户端 + Linux 服务器：无需 WSL2
 
@@ -30,7 +32,8 @@ Server 通过 [CUDA on WSL](https://docs.nvidia.com/cuda/wsl-user-guide/index.ht
 
 | 部署方式 | Server 运行位置 | Client 连接地址 |
 |---|---|---|
-| 同机 · Windows 笔记本或台式机 | 本机 WSL2 的 Linux 环境 | `http://localhost:8000` |
+| 同机 · 原生 Windows | Windows 本机（`win_amd64`，免编译） | `http://localhost:8000` |
+| 同机 · Windows + WSL2 | 本机 WSL2 的 Linux 环境 | `http://localhost:8000` |
 | 分机 · Windows + Linux GPU 主机 | Linux 服务器，无需 WSL2 | `http://<服务器地址>:8000` |
 
 具体安装步骤见[服务端安装指南](docs/INSTALL.zh-CN.md)。

@@ -1043,6 +1043,25 @@ bool enable_peer_access(int peer_device) {
   return true;
 }
 
+int64_t host_register_mapped(int64_t host_ptr, int64_t nbytes) {
+  void* hptr = reinterpret_cast<void*>(host_ptr);
+  CUDA_CHECK(cudaHostRegister(
+      hptr, static_cast<size_t>(nbytes),
+      cudaHostRegisterMapped | cudaHostRegisterPortable));
+  void* dptr = nullptr;
+  CUDA_CHECK(cudaHostGetDevicePointer(&dptr, hptr, 0));
+  return reinterpret_cast<int64_t>(dptr);
+}
+
+void host_unregister(int64_t host_ptr) {
+  if (host_ptr != 0) {
+    cudaError_t err = cudaHostUnregister(reinterpret_cast<void*>(host_ptr));
+    if (err != cudaSuccess) {
+      cudaGetLastError();  // clear sticky error during teardown
+    }
+  }
+}
+
 // -----------------------------------------------------------------------------
 // Python-callable Kernel Launchers
 // -----------------------------------------------------------------------------
@@ -1564,6 +1583,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("open_ipc_handle", &open_ipc_handle, "Open peer cudaIpcMemHandle");
   m.def("close_ipc_handle", &close_ipc_handle, "Close peer cudaIpcMemHandle");
   m.def("enable_peer_access", &enable_peer_access, "Enable NVLink P2P access to peer GPU");
+  m.def("host_register_mapped", &host_register_mapped, "Pin and map host SHM buffer for GPU access");
+  m.def("host_unregister", &host_unregister, "Unregister mapped host SHM buffer");
   m.def("splitk_p2p_add_rms_norm_fp8", &launch_splitk_p2p_add_rms_norm_fp8);
   m.def("splitk_p2p_add_rms_norm_bf16", &launch_splitk_p2p_add_rms_norm_bf16);
   m.def("p2p_allreduce_bf16", &launch_p2p_allreduce_bf16);

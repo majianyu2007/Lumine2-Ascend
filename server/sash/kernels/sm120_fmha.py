@@ -30,8 +30,8 @@ Causal mask uses bottom-right alignment: query i attends to key j when
 ``apache-tvm-ffi``, and ``cuda-bindings`` on an SM120 GPU.
 """
 
-import fcntl
 import functools
+import getpass
 import hashlib
 import importlib.metadata
 import json
@@ -75,9 +75,11 @@ def is_available() -> bool:
     """Return True if CuTeDSL and SM120 FMHA runtime dependencies are available."""
     try:
         _check_cutlass_dsl_version()
-        import cutlass  # noqa: F401
+        import cutlass.cute  # noqa: F401
+        import cuda.bindings.driver  # noqa: F401
+        import tvm_ffi  # noqa: F401
         return True
-    except (ImportError, RuntimeError):
+    except (ImportError, OSError, RuntimeError):
         return False
 
 
@@ -92,6 +94,8 @@ def _cutlass_dtype(torch_dtype: torch.dtype):
 
 
 def _check_sm120(device: torch.device) -> None:
+    if getattr(torch.version, "hip", None) is not None:
+        raise RuntimeError("SM120 FMHA kernel requires an NVIDIA SM120 GPU, not AMD ROCm")
     major, minor = torch.cuda.get_device_capability(device)
     if not (major == 12 and minor == 0):
         raise RuntimeError(
@@ -148,9 +152,10 @@ def _source_sha256() -> str:
 
 
 def _cache_base_dir() -> Path:
+    owner = _sanitize_symbol_name(getpass.getuser()) if os.name == "nt" else str(os.getuid())
     candidates = [
         Path(os.environ.get("XDG_CACHE_HOME") or (Path.home() / ".cache")) / "qwen35" / "sm120_fmha",
-        Path(tempfile.gettempdir()) / f"qwen35_sm120_fmha_{os.getuid()}",
+        Path(tempfile.gettempdir()) / f"qwen35_sm120_fmha_{owner}",
     ]
     for path in candidates:
         try:
@@ -162,6 +167,22 @@ def _cache_base_dir() -> Path:
         except OSError:
             continue
     return candidates[-1]
+
+
+def _lock_cache_file(handle, *, acquire: bool) -> None:
+    if os.name == "nt":
+        import msvcrt
+
+        handle.seek(0, os.SEEK_END)
+        if handle.tell() == 0:
+            handle.write(b"\0")
+            handle.flush()
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK if acquire else msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX if acquire else fcntl.LOCK_UN)
 
 
 def _read_meta(meta_path: Path):
@@ -192,8 +213,8 @@ def _load_or_compile_kernel(kernel_name: str, device: torch.device, compile_fn):
         object_path = module_dir / f"{safe_kernel}.o"
         meta_path = module_dir / "meta.json"
         lock_path = cache_base / f"{module_dir_name}.lock"
-        with open(lock_path, "a+") as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        with open(lock_path, "a+b") as lock_file:
+            _lock_cache_file(lock_file, acquire=True)
             try:
                 if object_path.exists() and _read_meta(meta_path) == expected_meta:
                     try:
@@ -212,7 +233,7 @@ def _load_or_compile_kernel(kernel_name: str, device: torch.device, compile_fn):
                         compiled.export_to_c(str(tmp_obj), function_name=symbol)
                         os.replace(tmp_obj, object_path)
                         if _read_meta(meta_path) != expected_meta:
-                            with open(tmp_meta, "w") as f:
+                            with open(tmp_meta, "w", encoding="utf-8") as f:
                                 json.dump(expected_meta, f, indent=2)
                             os.replace(tmp_meta, meta_path)
                     finally:
@@ -224,7 +245,7 @@ def _load_or_compile_kernel(kernel_name: str, device: torch.device, compile_fn):
                 except Exception:
                     return compiled
             finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                _lock_cache_file(lock_file, acquire=False)
     except OSError:
         return compile_fn()
 

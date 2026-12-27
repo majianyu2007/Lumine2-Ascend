@@ -13,7 +13,7 @@
   </tr>
 </table>
 
-> Run these commands from `client/` on Windows with Python 3.10+. By default, start Server in WSL2 on this same PC using the [server guide](../../server/docs/INSTALL.md); run the game and Client on Windows.
+> Run these commands from `client/` on Windows with Python 3.10+. By default, start Server in WSL2 on this same PC using the [server guide](../../server/docs/INSTALL.md); run the game and Client on Windows. For a Linux desktop, see [Linux (experimental)](#linux).
 
 <a id="step-1"></a>
 
@@ -129,7 +129,7 @@ See [configuration C](CONFIGURATION.md#command-line) for startup arguments.
 1. Startup prints the effective instruction, handoff keys, prompt files and log path so you can confirm the selected configuration.
 2. The client connects to the server and checks its configuration, failing immediately if it does not meet the requirements.
 3. After the `--start-delay` countdown, a configured process name is used to focus the game. If automatic focus fails, you have 10 seconds to switch manually. Without a process name, switch during the countdown; the foreground window at its end becomes the game window.
-4. Evaluation starts. If the game loses focus, all keys are released and input pauses; switching back within 10 seconds resumes execution, otherwise the client exits. Transient network/server failures—including timeouts, HTTP 5xx and HTTP 409 when the inference slot is busy—and parsing failures trigger retries with backoff. After five consecutive invalid actions, the client calls `/reset` to clear server context and recover.
+4. Evaluation starts. If the game loses focus, all keys are released and input pauses; switching back within 10 seconds resumes execution, otherwise the client exits. During injected input, the client makes a best-effort attempt to keep the cursor inside the game's visible client area (including a scoped `ClipCursor` during relative moves on Windows); set `POINTER_CONFINE=0` to disable. Transient network/server failures—including timeouts, HTTP 5xx and HTTP 409 when the inference slot is busy—and parsing failures trigger retries with backoff. After five consecutive invalid actions, the client calls `/reset` to clear server context and recover.
 5. Press Ctrl+F12 or Ctrl+C to stop. Normal stops and error exits release model-controlled keys. An unfinished HTTP request is allowed to return or time out in the background before its connection closes; stopping does not wait for it.
 
 </details>
@@ -153,6 +153,97 @@ Each step writes a JSONL record, by default under `execution_data/`. Server conf
 
 </details>
 
+<a id="linux"></a>
+
+## Linux (experimental)
+
+The client also runs on Linux desktops such as CachyOS and Bazzite, for games started through Proton/Wine or natively. Steps 2–5 above apply unchanged; installation and the points below differ. The Linux backend is new: please report what works and what does not on your system.
+
+**Requirements:** a regular desktop session (KDE Plasma, GNOME and others, Wayland or X11) · GStreamer · write access to `/dev/uinput` · Python 3.10+. Steam Gaming Mode (the gamescope session) is not supported; use Desktop Mode.
+
+### Install
+
+```bash
+cd client
+bash install.sh
+```
+
+The installer prepares `client/.venv` like `install.ps1`, then checks screen capture and input access and prints what is missing. It does not change system packages or permissions.
+
+> **Completion check**
+>
+> `Client installation complete` appears without desktop warnings.
+
+<details>
+<summary>Notes: GStreamer packages and input permission</summary>
+
+Screen capture runs `gst-launch-1.0` with the base and good plugins; a Wayland session also needs the PipeWire plugin (`pipewiresrc`) and an `xdg-desktop-portal` backend with screen sharing, which KDE Plasma and GNOME include.
+
+| Distribution | Install if reported missing |
+|---|---|
+| CachyOS / Arch | `sudo pacman -S --needed gstreamer gst-plugins-base gst-plugins-good gst-plugin-pipewire` |
+| Bazzite / Fedora Atomic | `rpm-ostree install gstreamer1-plugins-base gstreamer1-plugins-good pipewire-gstreamer`, then reboot |
+| Fedora | `sudo dnf install gstreamer1 gstreamer1-plugins-base gstreamer1-plugins-good pipewire-gstreamer` |
+| Debian / Ubuntu | `sudo apt install gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-pipewire` |
+
+Keyboard and mouse input goes through a virtual device named `Lumine2 virtual input`, created with `/dev/uinput`. Systems with Steam's udev rules usually grant the logged-in user access already. Otherwise add a rule:
+
+```bash
+echo 'KERNEL=="uinput", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uinput"' | sudo tee /etc/udev/rules.d/60-lumine2-uinput.rules
+sudo modprobe uinput && sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
+```
+
+This lets every program of the logged-in user create input devices, which is one more reason to follow the [host safety advice](../../README.md#safety--responsible-use).
+
+</details>
+
+### Compatibility notes
+
+- **KDE Plasma:** KWin capture is used directly; it does not show the portal dialog. Tested on Plasma 6. Where KWin does not hand out frames to the client, the client says so and uses the portal; set `CAPTURE_BACKEND=portal` to always use it. This API does not ask for consent; use it only on a trusted desktop.
+- **GNOME (Ubuntu 22.04/24.04):** uses the portal; install `gstreamer1.0-pipewire` and `xdg-desktop-portal-gnome`. Focus is tracked through XWayland; native Wayland games cannot be tracked. Mutter may ignore `XWarpPointer`; if the pointer confinement warning appears, set `POINTER_CONFINE=0` or disable the screen-edge hot corner.
+- **Fedora / Bazzite:** install `pipewire-gstreamer` (or the `rpm-ostree` equivalent). Flatpak Steam runs games in its own process namespace, so use manual focus instead of `process_name`.
+- **X11:** captures through `ximagesrc`; `--monitor-index` selects the monitor.
+- **NixOS:** not supported out of the box; `ctypes` needs the X11/GStreamer libraries on the loader path, so use a wrapper at your own risk.
+- **Steam Gaming Mode / gamescope:** not supported; use Desktop Mode and an X11/XWayland game window.
+- **FPS / pointer lock:** set `POINTER_CONFINE=0` if the game needs the pointer outside the selected window.
+
+### Run
+
+Open the game, enter a playable scene, then run from `client/`:
+
+```bash
+export MODEL_API_URL="http://127.0.0.1:8000/v1/chat/completions"
+./.venv/bin/python run.py \
+  --process-name "Cyberpunk2077.exe" \
+  --game "cyberpunk_2077_en" \
+  --instruction "Progress through the main storyline" \
+  --start-delay 5 \
+  --max-steps 0 \
+  --execution-data-path "execution_data/cyberpunk2077_run1.jsonl"
+```
+
+For a Proton/Wine game, `--process-name` is the same Windows executable name as on Windows; for a native game it is the name of its binary.
+
+### Differences from Windows
+
+| Topic | Linux behavior |
+|---|---|
+| Screen capture | **KDE Plasma:** captures the monitor that contains the selected game window through `org.kde.KWin.ScreenShot2`, and follows the window if it moves to another monitor; no screen-sharing dialog appears and `--monitor-index` has no effect. If KWin refuses, the portal is used as on other Wayland desktops. Set `CAPTURE_BACKEND=portal` to force the portal instead. This screenshot API does not ask for consent, so use it only on a trusted desktop. **Other Wayland desktops:** before the countdown, the desktop asks which monitor to share; select the one showing the game. The choice is remembered in `~/.local/state/lumine2-client/`, and `--monitor-index` has no effect. To change it later, remove `~/.local/state/lumine2-client/screencast-restore-token` before starting. A monitor capture includes every window on it, so keep the client terminal and other windows off that monitor or minimize them. **X11:** the X server is captured directly and `--monitor-index` selects the monitor, primary first. |
+| Focus | Focus is tracked for X11 and XWayland windows, which covers Proton/Wine games by default. A native Wayland window, including a nested gamescope, cannot be tracked: the client then refuses to start, because input would keep going to whichever window is in front. Set `LUMINE_ALLOW_UNTRACKED_FOCUS=1` to run anyway under supervision. |
+| Pointer | Linux warps the pointer via X11 (which also avoids KDE screen-edge hot corners; Wayland compositors such as Mutter may ignore `XWarpPointer`), whereas Windows clamps to the visible client area and applies a scoped `ClipCursor` during injected relative movement. Both platforms support `POINTER_CONFINE=0` to disable. |
+| Stopping | **Ctrl+C** in the client terminal always works. **Ctrl+F12** works while an X11/XWayland window such as the game has focus. It works in every window if your user may read keyboard devices (the `input` group); startup prints which case applies. |
+| Recommended settings | 1080p and 100% display scaling, as on Windows. Instead of disabling "Enhance pointer precision", set the pointer acceleration profile to **flat** with default speed. The virtual mouse appears in the desktop's mouse settings as `Lumine2 virtual input` while the client is running. |
+
+<details>
+<summary>Notes: process names, the stop hotkey and known limits</summary>
+
+- **Process names:** the kernel shortens process names to 15 characters, so `ps` shows `Cyberpunk2077.e`; keep the full executable name in `config.json`. Windows that do not publish `_NET_WM_PID` are matched by `WM_CLASS` or their exact title instead. If the game window is still not found (for example with Flatpak Steam, whose games run in their own process namespace), remove `process_name` for that game from `config.json` and switch to the game during the countdown.
+- **Ctrl+F12 everywhere:** `sudo usermod -aG input "$USER"`, then log in again. On Fedora Atomic systems such as Bazzite, first run `grep -E '^input:' /usr/lib/group | sudo tee -a /etc/group`. Members of this group can read all keyboard input, so decide whether that fits your machine.
+- **Display scaling:** with scaling other than 100%, the captured monitor is resized to its logical size before the usual resize to 1280×720. If the desktop does not report the monitor size, the picture is fitted into a 1920×1080 frame with black borders; it is never stretched.
+- **Screen sharing (portal):** stopping the share from the desktop's indicator ends capture, and the client exits with a capture error. KDE Plasma's direct KWin backend has no share indicator and no consent dialog.
+
+</details>
+
 ## If a Step Fails
 
 | Step | Problem | What to check |
@@ -161,3 +252,4 @@ Each step writes a JSONL record, by default under `execution_data/`. Server conf
 | [02](#step-2) | Connection failure | Confirm Server is running and the address and port match; see [connection troubleshooting](CONFIGURATION.md#connection) |
 | [04](#step-4) | Game is not focused | Check `process_name` or switch to the game manually during the countdown |
 | [05](#step-5) | Run logs not found | Check the log path printed at startup; logs and server settings default to `execution_data/` |
+| [Linux](#linux) | Capture or input does not start | Rerun `install.sh` and resolve its desktop warnings; the error names the missing GStreamer part or the `/dev/uinput` permission |

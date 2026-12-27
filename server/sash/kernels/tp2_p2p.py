@@ -10,9 +10,13 @@ Provides:
 """
 from __future__ import annotations
 
+import atexit
+import ctypes
+import mmap
 import os
 from pathlib import Path
 from typing import Sequence
+import uuid
 
 from sash import config
 import torch
@@ -198,30 +202,55 @@ def vit_fc1_slice(d_in: int, rank: int, tp_size: int = 2, align: int = 16) -> tu
     return (0, mid) if rank == 0 else (mid, d_in)
 
 
+_SHM_HALF_NBYTES = (_IPC_SLAB_NBYTES + 4095) & ~4095
+_SHM_TOTAL_NBYTES = 2 * _SHM_HALF_NBYTES
+_SHM_PREFIX = "shm:"
+_SHM_MAPPED_TOKEN = b"shm_mapped"
+_SHM_ACK_TOKEN = b"shm_ack"
+
+
+def resolve_tp2_transport(
+    can_p2p: tuple[bool, bool],
+    requested: str | None = None,
+) -> str:
+    """Resolve TP2 collective transport ('p2p' or 'shm')."""
+    mode = (requested if requested is not None else config.get_str("TP2_TRANSPORT")).strip().lower()
+    if mode not in ("auto", "p2p", "shm"):
+        raise ValueError(f"TP2_TRANSPORT must be 'auto', 'p2p', or 'shm', got {mode!r}")
+    if mode == "p2p":
+        return "p2p"
+    if mode == "shm":
+        return "shm"
+    return "p2p" if (can_p2p[0] and can_p2p[1]) else "shm"
+
+
 def validate_nv12_pair(
     gpu_names: Sequence[str],
     visible_ids: tuple[int, ...] | None = None,
     can_p2p: tuple[bool, bool] = (True, True),
     allow_any_pair: bool = False,
     allow_pcie_nv12_pair: bool = False,
+    require_p2p: bool = True,
 ) -> None:
-    """Validate strict H100 NVL NV12 HBM3 pair constraints for TP2.
+    """Validate TP2 GPU pair constraints.
 
     Enforces:
-      * Exactly 2 GPUs with bidirectional P2P access (`can_p2p == (True, True)`).
-      * Neither GPU is an H100 PCIe (HBM2e) card unless `allow_pcie_nv12_pair=True`
-        (`TP2_ALLOW_PCIE_NV12_PAIR=1`, functional pre-verification on Pair C `(4, 5)` only).
-      * When physical `visible_ids` are provided (e.g. `CUDA_VISIBLE_DEVICES=0,1`
-        or `2,3`), they must form a bonded NV12 pair (`(0, 1)`, `(2, 3)`, or `(4, 5)`
-        when `allow_pcie_nv12_pair=True`). Cross-pair splits are always rejected.
+      * At least 2 visible GPUs with bidirectional P2P access when `require_p2p=True`
+        (skipped for zero-copy mapped host-SHM transport when `require_p2p=False`).
+      * Unless `allow_any_pair=True` (or running non-H100 GPUs over SHM), neither GPU
+        is an H100 PCIe (HBM2e) card unless `allow_pcie_nv12_pair=True` and physical
+        `visible_ids` match a bonded NV12 pair.
     """
     if len(gpu_names) < 2:
         raise RuntimeError(f"TP_SIZE=2 requires at least 2 visible GPUs, found {len(gpu_names)}")
-    if not (can_p2p[0] and can_p2p[1]):
+    if require_p2p and not (can_p2p[0] and can_p2p[1]):
         raise RuntimeError(
             "TP_SIZE=2 requires bidirectional NVLink P2P access between rank 0 and rank 1"
         )
     if allow_any_pair:
+        return
+    is_h100_pair = any("H100" in name.upper() for name in gpu_names[:2])
+    if not require_p2p and not is_h100_pair:
         return
     if not allow_pcie_nv12_pair:
         for idx, name in enumerate(gpu_names[:2]):
@@ -248,16 +277,22 @@ def validate_nv12_pair(
 
 
 def load_p2p_ext():
-    """JIT-compile and cache the SM90 NV12 P2P CUDA C++ extension."""
+    """JIT-compile and cache the TP2 P2P / mapped-SHM CUDA C++ extension."""
     global _EXT_MOD
     if _EXT_MOD is not None:
         return _EXT_MOD
     from torch.utils.cpp_extension import load
 
-    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "9.0")
+    arch_tag = "sm90"
+    if torch.cuda.is_available():
+        maj, min_ = torch.cuda.get_device_capability()
+        arch_tag = f"sm{maj}{min_}"
+        os.environ.setdefault("TORCH_CUDA_ARCH_LIST", f"{maj}.{min_}")
+    else:
+        os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "9.0")
     src = str(Path(__file__).resolve().with_name("tp2_p2p_ext.cu"))
     build_dir = os.environ.get("TORCH_EXTENSIONS_DIR", "/tmp/h100_torch_ext")
-    ext_dir = Path(build_dir) / "tp2_p2p_ext"
+    ext_dir = Path(build_dir) / f"tp2_p2p_ext_{arch_tag}"
     ext_dir.mkdir(parents=True, exist_ok=True)
     _EXT_MOD = load(
         name="tp2_p2p_ext",
@@ -274,33 +309,128 @@ def load_p2p_ext():
 
 
 class TP2Context:
-    """Per-rank NVLink P2P IPC buffer context and fused collective launchers."""
+    """Per-rank TP2 IPC buffer context (NVLink P2P or zero-copy mapped host SHM) and fused launchers."""
 
-    def __init__(self, rank: int, device_idx: int, peer_device_idx: int, strict_fence: bool | None = None):
+    def __init__(
+        self,
+        rank: int,
+        device_idx: int,
+        peer_device_idx: int,
+        strict_fence: bool | None = None,
+        transport: str = "p2p",
+        shm_path: str | None = None,
+    ):
         if rank not in (0, 1):
             raise ValueError(f"TP2 rank must be 0 or 1, got {rank}")
+        if transport not in ("p2p", "shm"):
+            raise ValueError(f"TP2 transport must be 'p2p' or 'shm', got {transport!r}")
         self.rank = rank
         self.world_size = 2
         self.device_idx = device_idx
         self.peer_device_idx = peer_device_idx
+        self.transport = transport
         self.strict_fence = (
-            config.get_bool("TP2_P2P_STRICT_FENCE")
+            config.get_bool("TP2_P2P_STRICT_FENCE", transport == "shm")
             if strict_fence is None
             else bool(strict_fence)
         )
+        self._closed = False
+        self._local_seq_ptr = 0
+        self._local_slab_ptr = 0
+        self._peer_slab_ptr = 0
+        self._shm_path: str | None = None
+        self._shm_owns_file = False
+        self._shm_fd: int | None = None
+        self._shm_mmap: mmap.mmap | None = None
+        self._shm_host_addr = 0
         self.ext = load_p2p_ext()
 
         torch.cuda.set_device(device_idx)
-        if not self.ext.enable_peer_access(peer_device_idx):
-            raise RuntimeError(
-                f"Rank {rank}: failed to enable CUDA peer access {device_idx} -> {peer_device_idx}"
-            )
-
-        self._local_slab_ptr = int(self.ext.alloc_raw_device(_IPC_SLAB_NBYTES))
         self._local_seq_ptr = int(self.ext.alloc_raw_device(_LOCAL_SEQ_NBYTES))
-        self._peer_slab_ptr = 0
-        self._closed = False
-        self._ipc_handle: bytes = self.ext.get_ipc_handle(self._local_slab_ptr)
+
+        if transport == "p2p":
+            if not self.ext.enable_peer_access(peer_device_idx):
+                raise RuntimeError(
+                    f"Rank {rank}: failed to enable CUDA peer access {device_idx} -> {peer_device_idx}"
+                )
+            self._local_slab_ptr = int(self.ext.alloc_raw_device(_IPC_SLAB_NBYTES))
+            self._ipc_handle: bytes = self.ext.get_ipc_handle(self._local_slab_ptr)
+        else:
+            if rank == 0:
+                if shm_path is None:
+                    shm_path = f"/dev/shm/lumine_tp2_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+                    fd = os.open(shm_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                    try:
+                        os.ftruncate(fd, _SHM_TOTAL_NBYTES)
+                    except Exception:
+                        os.close(fd)
+                        try:
+                            os.unlink(shm_path)
+                        except FileNotFoundError:
+                            pass
+                        raise
+                    os.close(fd)
+                    self._shm_owns_file = True
+                    self._shm_path = shm_path
+                try:
+                    self._map_shm_slab(shm_path, zero_init=self._shm_owns_file)
+                except Exception:
+                    self._unlink_shm_file()
+                    raise
+                self._ipc_handle = f"{_SHM_PREFIX}{shm_path}".encode("utf-8")
+                if self._shm_owns_file:
+                    atexit.register(self._unlink_shm_file)
+            elif shm_path is not None:
+                self._map_shm_slab(shm_path, zero_init=False)
+                self._ipc_handle = _SHM_MAPPED_TOKEN
+            else:
+                self._ipc_handle = _SHM_ACK_TOKEN
+
+    def _map_shm_slab(self, shm_path: str, zero_init: bool) -> None:
+        fd = os.open(shm_path, os.O_RDWR)
+        mm = None
+        try:
+            mm = mmap.mmap(fd, _SHM_TOTAL_NBYTES, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+            host_addr = ctypes.addressof(ctypes.c_char.from_buffer(mm))
+            if zero_init:
+                # Fault and zero all pages upfront before pinning for CUDA.
+                ctypes.memset(host_addr, 0, _SHM_TOTAL_NBYTES)
+            try:
+                dev_base = int(self.ext.host_register_mapped(host_addr, _SHM_TOTAL_NBYTES))
+            except RuntimeError as exc:
+                mib = _SHM_TOTAL_NBYTES / (1024 * 1024)
+                raise RuntimeError(
+                    f"cudaHostRegister failed while pinning {mib:.1f} MiB host SHM slab "
+                    f"({shm_path}): {exc}. Check locked memory limit (`ulimit -l` / "
+                    "RLIMIT_MEMLOCK; e.g. `ulimit -l unlimited` or `--ulimit memlock=-1`)."
+                ) from exc
+        except Exception:
+            if mm is not None:
+                mm.close()
+            os.close(fd)
+            raise
+        self._shm_path = shm_path
+        self._shm_fd = fd
+        self._shm_mmap = mm
+        self._shm_host_addr = host_addr
+        self._local_slab_ptr = dev_base if self.rank == 0 else dev_base + _SHM_HALF_NBYTES
+        self._peer_slab_ptr = dev_base + _SHM_HALF_NBYTES if self.rank == 0 else dev_base
+
+    def _unlink_shm_file(self) -> None:
+        try:
+            atexit.unregister(self._unlink_shm_file)
+        except Exception:
+            pass
+        if self._shm_owns_file and self._shm_path:
+            try:
+                os.unlink(self._shm_path)
+            except FileNotFoundError:
+                pass
+            self._shm_owns_file = False
+
+    @property
+    def shm_path(self) -> str | None:
+        return self._shm_path
 
     @property
     def ipc_handle(self) -> bytes:
@@ -308,7 +438,17 @@ class TP2Context:
 
     def attach_peer(self, peer_ipc_handle: bytes) -> None:
         torch.cuda.set_device(self.device_idx)
-        self._peer_slab_ptr = int(self.ext.open_ipc_handle(peer_ipc_handle))
+        if self.transport == "p2p":
+            self._peer_slab_ptr = int(self.ext.open_ipc_handle(peer_ipc_handle))
+            return
+        if self.rank == 1 and self._peer_slab_ptr == 0:
+            txt = peer_ipc_handle.decode("utf-8")
+            if not txt.startswith(_SHM_PREFIX):
+                raise RuntimeError(f"Rank 1 expected shm handle, got {peer_ipc_handle!r}")
+            self._map_shm_slab(txt[len(_SHM_PREFIX):], zero_init=False)
+        elif self.rank == 0 and peer_ipc_handle == _SHM_MAPPED_TOKEN:
+            # Peer already mmap'd and pinned the shared inode; safe to unlink path now.
+            self._unlink_shm_file()
 
     def _require_attached(self) -> None:
         if self._peer_slab_ptr == 0:
@@ -323,18 +463,41 @@ class TP2Context:
             torch.cuda.synchronize()
         except Exception:
             pass
-        if self._peer_slab_ptr:
-            try:
-                self.ext.close_ipc_handle(self._peer_slab_ptr)
-            except Exception:
-                pass
+        if self.transport == "p2p":
+            if self._peer_slab_ptr:
+                try:
+                    self.ext.close_ipc_handle(self._peer_slab_ptr)
+                except Exception:
+                    pass
+                self._peer_slab_ptr = 0
+            if self._local_slab_ptr:
+                try:
+                    self.ext.free_raw_device(self._local_slab_ptr)
+                except Exception:
+                    pass
+                self._local_slab_ptr = 0
+        else:
             self._peer_slab_ptr = 0
-        if self._local_slab_ptr:
-            try:
-                self.ext.free_raw_device(self._local_slab_ptr)
-            except Exception:
-                pass
             self._local_slab_ptr = 0
+            if self._shm_host_addr:
+                try:
+                    self.ext.host_unregister(self._shm_host_addr)
+                except Exception:
+                    pass
+                self._shm_host_addr = 0
+            if self._shm_mmap is not None:
+                try:
+                    self._shm_mmap.close()
+                except Exception:
+                    pass
+                self._shm_mmap = None
+            if self._shm_fd is not None:
+                try:
+                    os.close(self._shm_fd)
+                except Exception:
+                    pass
+                self._shm_fd = None
+            self._unlink_shm_file()
         if self._local_seq_ptr:
             try:
                 self.ext.free_raw_device(self._local_seq_ptr)

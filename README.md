@@ -37,7 +37,7 @@
 - **Zero-Shot Cross-Game Generalization:** Finishes the main storyline of the *Cyberpunk 2077: Phantom Liberty* expansion without having seen it during training. Across **35 evaluated games** (including **14 unseen titles** such as *Honkai: Star Rail* and *Phantom Blade Zero*), Lumine 2 sustains hours of progression.
 - **Runs on a Single Consumer GPU:** Runs stably in real time (5 Hz observation, 30 Hz actions within a 200 ms budget) on a **single RTX 5090 D v2 (24 GB)** shared with the game itself, peaking at **14.1 GB VRAM** and averaging **136 ms** per action turn while co-running *Genshin Impact*.
 - **Two-Timescale Memory & Dual Modes:** [SASH](server/docs/ARCHITECTURE.md) maintains up to **24 s of recent frames** and **15 reasoning episodes** spanning minutes within a 128K context window. Supports both **Adaptive Thinking** (thinks when needed before acting) and **Instant** (action-only) modes.
-- **Fully Open Foundation:** Releases the inference engine (`server/`), Windows real-time evaluation client (`client/`), **8,788 hours** of [gameplay data](https://huggingface.co/datasets/LumineResearch/Lumine2-data) across **134 games**, and two sets of model weights, [Lumine2](https://huggingface.co/LumineResearch/Lumine2) and [Lumine2-EN](https://huggingface.co/LumineResearch/Lumine2-EN).
+- **Fully Open Foundation:** Releases the inference engine (`server/`), real-time evaluation client for Windows and, experimentally, Linux (`client/`), **8,788 hours** of [gameplay data](https://huggingface.co/datasets/LumineResearch/Lumine2-data) across **134 games**, and two sets of model weights, [Lumine2](https://huggingface.co/LumineResearch/Lumine2) and [Lumine2-EN](https://huggingface.co/LumineResearch/Lumine2-EN).
 
 ## Components & System Requirements
 
@@ -45,12 +45,12 @@
   <tr>
     <td width="50%" align="center" valign="top">
       <h3 align="center">Lumine 2 Server</h3>
-      <p align="center">Real-time FP8 serving engine<br>SASH context management · OpenAI API<br><sub>Linux / WSL2 · Python 3.13 · CUDA 13.0 / 13.3</sub></p>
+      <p align="center">Real-time FP8 serving engine<br>SASH context management · OpenAI API<br><sub>Linux / WSL2 / Native Windows · Python 3.13</sub></p>
       <p align="center"><a href="server/README.md">Overview</a> · <a href="server/docs/INSTALL.md">Installation</a> · <a href="server/docs/API.md">API</a></p>
     </td>
     <td width="50%" align="center" valign="top">
       <h3 align="center">Lumine 2 Client</h3>
-      <p align="center">Screen capture &amp; OS-level input<br>Editable game prompts<br><sub>Windows · Python 3.10+</sub></p>
+      <p align="center">Screen capture &amp; OS-level input<br>Editable game prompts<br><sub>Windows · Linux (experimental) · Python 3.10+</sub></p>
       <p align="center"><a href="client/README.md">Overview</a> · <a href="client/docs/INSTALL.md">Installation</a> · <a href="client/docs/CONFIGURATION.md">Configuration</a></p>
     </td>
   </tr>
@@ -58,8 +58,8 @@
 
 | Component | OS | Python | Hardware & Runtime |
 |---|---|---|---|
-| **Server** (`server/`) | Linux `x86_64` (Ubuntu 22.04/24.04 or WSL2) | 3.13 | NVIDIA **RTX 5090** or **H100** (currently the only GPUs adapted and tested; other GPUs are not guaranteed to work); CUDA **13.0 / 13.3**; ≥16 GB VRAM (24 GB+ recommended). |
-| **Client** (`client/`) | Windows 10 / 11 | 3.10+ | Running PC game + reachable Server (`localhost` via WSL2 or remote Linux host). |
+| **Server** (`server/`) | Linux `x86_64` (Ubuntu 22.04/24.04 or WSL2), or [Native Windows `x64`](server/docs/INSTALL.md#native-windows) (zero C++ build) | 3.13 | NVIDIA **RTX 50-series (SM120)**, **H100 (SM90)**, or **RTX 40-series (SM89)**; Linux/WSL2 needs CUDA **13.0 / 13.3** (not needed on native Windows); ≥16 GB VRAM (24 GB+ recommended). |
+| **Client** (`client/`) | Windows 10 / 11; Linux desktop ([experimental](client/docs/INSTALL.md#linux)) | 3.10+ | Running PC game + reachable Server (`localhost` via native Windows, WSL2 or Linux, or a remote Linux host). |
 
 **Real-Time Inference Speed & VRAM** (one new frame every 200 ms; routine actions must respond within **200 ms**):
 
@@ -75,7 +75,19 @@
 
 ## Quick Start
 
-On a single **RTX 5090 D v2 Windows PC**, the game and Client run natively on Windows while Server runs in WSL2. **Install once, then start Server and launch Client with Python.** For a separate Linux GPU server, no WSL2 is needed (see [separate Linux server setup](#remote-server)).
+<a id="native-windows-server"></a>
+<a id="remote-server"></a>
+
+**Choose your setup.** The steps below describe the default: one Windows PC with Server in WSL2. For another setup, follow its row.
+
+| Setup | Server | Client | Status | Steps |
+|---|---|---|---|---|
+| One Windows PC (default) | WSL2 | Windows | Supported | Steps 1–3 below |
+| One Windows PC, no WSL2 | Native Windows | Windows | Not yet fully tested across different hardware; if you run into problems, use the default setup | [Native Windows installation](server/docs/INSTALL.md#native-windows) instead of step 2 |
+| Windows PC + separate Linux GPU host (LAN or remote) | Linux, no WSL2 | Windows | Supported | Step 2 on the Linux host and step 3 on Windows with the host's address in `MODEL_API_URL`; see [deployment options](server/README.md#deployment) and [connection settings](client/docs/CONFIGURATION.md#connection) |
+| Linux desktop | Linux, local or remote | Linux (Wayland / X11) | Experimental | Follow the [Linux guide](client/docs/INSTALL.md#linux) instead of step 3. For a remote server, replace `127.0.0.1` in `MODEL_API_URL` with the server's IP address or hostname. |
+
+On a single **RTX 5090 D v2 Windows PC**, the game and Client run natively on Windows while Server runs in WSL2. **Install once, then start Server and launch Client with Python.**
 
 <a id="prepare"></a>
 
@@ -90,7 +102,7 @@ cd Lumine2
 
 - **GPU driver:** Install an [NVIDIA Windows driver with CUDA on WSL support](https://docs.nvidia.com/cuda/wsl-user-guide/index.html). Do **not** install a Linux GPU driver inside WSL2. When running on one PC, the game and Server share VRAM; see [environment and VRAM notes](server/docs/INSTALL.md#step-1).
 - **Model weights:** Download [Lumine2](https://huggingface.co/LumineResearch/Lumine2) or [Lumine2-EN](https://huggingface.co/LumineResearch/Lumine2-EN) from Hugging Face and enter its directory when installing Server. Lumine2 is the model in the technical report (all reported results come from it) and usually thinks in Chinese, even in games with an English UI. Lumine2-EN uses the same recipe and data with a higher share of English: with an English system prompt and English HUD, it thinks in English. It has not been as thoroughly evaluated as Lumine2 and is recommended for English-speaking users. Both share the same Server and Client. For example, with the Hugging Face CLI (requires `huggingface_hub`): `hf download LumineResearch/Lumine2-EN --local-dir ~/models/Lumine2-EN`.
-- **WSL2 (same-PC setup only):** Run in **Windows PowerShell as administrator** (skip if Ubuntu 24.04 already runs under WSL2):
+- **WSL2 (default setup only):** Run in **Windows PowerShell as administrator** (skip if Ubuntu 24.04 already runs under WSL2):
 
 ```powershell
 wsl --install -d Ubuntu-24.04
@@ -114,6 +126,14 @@ bash start.sh --idle-reset-secs 3600
 ```
 
 Wait until you see **`Uvicorn running on ...:8000`** and keep this terminal open.
+
+To reproduce the full gameplay performance reported in the technical report, set the following environment variable before starting Server. Compared with the default FP8 KV cache, BF16 KV cache can slightly improve gameplay performance, but uses more VRAM and increases inference time, typically requiring a professional-grade GPU:
+
+```ini
+KV_CACHE_DTYPE=bf16
+```
+
+For example: `KV_CACHE_DTYPE=bf16 bash start.sh --idle-reset-secs 3600`.
 
 <details>
 <summary>Notes: startup parameters, modes, and speed tuning</summary>
@@ -167,91 +187,14 @@ Switch to the game window during the 5-second countdown. Press **Ctrl+F12** (glo
 
 </details>
 
-<a id="remote-server"></a>
-
-<details>
-<summary>Optional: Windows client + separate Linux GPU server (no WSL2)</summary>
-
-On the remote Linux GPU host, install and start Server directly from `Lumine2/server/`:
-
-```bash
-bash install.sh --model-path /path/to/model
-bash start.sh --idle-reset-secs 3600
-```
-
-On Windows, install Client in `client/`, open your game, and point `MODEL_API_URL` to the server’s address and port:
-
-```powershell
-$env:MODEL_API_URL="http://192.168.1.10:8000/v1/chat/completions"
-.\.venv\Scripts\python.exe run.py `
-  --process-name "Cyberpunk2077.exe" `
-  --game "cyberpunk_2077_en" `
-  --instruction "Progress through the main storyline" `
-  --execution-data-path "execution_data/cyberpunk2077_run1.jsonl"
-```
-
-Replace `192.168.1.10:8000` with your server’s reachable address and port. See [connection settings](client/docs/CONFIGURATION.md#connection) and [deployment options](server/README.md#deployment) for details.
-
-</details>
-
 <a id="output-format"></a>
-
-## Special Tokens & Output Format
-
-Lumine 2 adds five special tokens to the Qwen3.5 vocabulary. Images and chat turns use Qwen3.5's own tokens (`<|vision_start|>`, `<|image_pad|>`, `<|vision_end|>`, `<|im_start|>`, `<|im_end|>`).
-
-| Token | Role |
-|---|---|
-| `<\|thought_start\|>` / `<\|thought_end\|>` | Wrap a thought (Adaptive Thinking mode only) |
-| `<\|action_start\|>` / `<\|action_end\|>` | Wrap the action; every step ends with exactly one action, and `<\|action_end\|>` also stops decoding |
-| `<\|action_sep\|>` | Separates the mouse field and the six key chunks |
-
-The **first token** of each step decides the mode: `<|thought_start|>` means the model reasons before acting, and `<|action_start|>` means it acts directly.
-
-**Acting directly** (most steps; every step in Instant mode):
-
-```text
-<|action_start|>24 -6 0<|action_sep|> W Shift<|action_sep|> W Shift<|action_sep|> W Shift<|action_sep|> W Shift<|action_sep|> W<|action_sep|> W<|action_end|>
-```
-
-**Reasoning, then acting** (when the situation changes or the plan needs updating):
-
-```text
-<|thought_start|>The dialogue has ended and the quest marker points to the elevator on the right. Turn right, walk to the elevator panel, then press F to call it.<|thought_end|><|action_start|>180 0 0<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_end|>
-```
-
-Both examples are illustrative outputs from *Cyberpunk 2077*. Lumine2 usually thinks in Chinese even in games with an English UI; for English thoughts, use Lumine2-EN. In the first example, the view turns slightly right and up while W and Shift are held for the first four chunks (133 ms, sprinting forward) and only W for the last two (67 ms, walking forward).
-
-**When each format is produced:**
-
-| Server mode | Acting directly | Reasoning, then acting |
-|---|---|---|
-| **Adaptive Thinking** (default, `--reasoning`) | Default; the model chooses `<\|action_start\|>` as its first token | The model chooses `<\|thought_start\|>`; also forced by the server when no thought has occurred in the last `--force-thinking-steps − 1` steps (default 119 steps, ≈ 24 s) |
-| **Instant** (`--no-reasoning`, or a request with `action_only: true`) | Always; the server fixes the first token to `<\|action_start\|>` | Never; thought tokens are forbidden |
-
-Each reasoning step is stored as an episode in episodic memory (up to 15 by default) and fed back as context for later steps; see [SASH](server/docs/ARCHITECTURE.md). For the request and response API, see the [API reference](server/docs/API.md).
-
 <a id="action-space"></a>
+<a id="special-tokens--output-format"></a>
+<a id="action-space--controls"></a>
 
-## Action Space & Controls
+## Output Format & Action Space
 
-Each action covers the next 200 ms: `dx dy wheel` is the relative mouse movement and scroll over the step, followed by six key chunks of 33 ms each, giving 30 Hz keyboard control. Each chunk lists the keys held, starting with a space; an empty chunk means no key is held. A key in consecutive chunks stays pressed, and a key not listed is released. Client executes the action as OS-level input on Windows.
-
-The vocabulary has 85 keys:
-
-| Category | Supported keys |
-|---|---|
-| Mouse movement | Relative `dx` / `dy` (±10,000 per step; dx > 0 right, dy > 0 down), wheel (±120; > 0 scrolls up) |
-| Mouse buttons | `LB` `RB` `MB` (left / right / middle) |
-| Letters & numbers | `A`–`Z`, `Zero`–`Nine` (number keys 0–9) |
-| Function keys | `F1`–`F12` |
-| Control keys | `Esc` `Tab` `Caps` `Shift` `Ctrl` `Alt` `RShift` `RCtrl` `RAlt` `Space` `Enter` `Backspace` |
-| Editing & navigation | `Insert` `Delete` `Home` `End` `PageUp` `PageDown` `Up` `Down` `Left` `Right` `PrintScreen` |
-| Symbols | `;` `=` `,` `-` `.` `/` `` ` `` `[` `\` `]` `'` |
-
-- **Game key bindings:** What each key does in a game comes from that game's system prompt (the controls section in [client/prompts/games/](client/prompts/games/)). The built-in prompts assume each game's **default key bindings**; if you remap keys in-game, update the prompt to match. When adding a new game, list its controls using the key names above (see [adding a game](client/docs/CONFIGURATION.md#prompts)).
-- **Operator controls:** Press **Ctrl+F12** (global hotkey) or **Ctrl+C** in the client terminal to stop. The model never needs these; if it ever presses Ctrl+F12 itself, the run stops safely.
-- **Protocol details:** Key names are case-insensitive and are defined in [action_protocol.py](client/lumine2_client/model/action_protocol.py); an invalid action is never partially executed: that step sends no input, and repeated invalid actions trigger a model context reset.
+At every step the model returns an optional thought and exactly one action, which covers the next 200 ms: the relative mouse movement and scroll, then six key chunks of 33 ms each from a vocabulary of 85 keys. The special tokens, both output formats and the full key list are in the [API guide](server/docs/API.md#output-format).
 
 <a id="documentation"></a>
 
@@ -264,7 +207,7 @@ The vocabulary has 85 keys:
 | [03 · Server configuration](server/docs/CONFIGURATION.md) | Inference parameters, SASH windows and backends |
 | [04 · Client configuration](client/docs/CONFIGURATION.md) | Tasks, keys, modes and adding new game prompts |
 | [05 · Architecture & implementation](server/docs/ARCHITECTURE.md) | SASH diagrams, cache reuse and the inference engine |
-| [06 · API reference](server/docs/API.md) | Request formats, response examples and custom client integration |
+| [06 · API reference](server/docs/API.md) | Request formats, response examples, output format, action space and custom client integration |
 
 <details>
 <summary>Directory structure</summary>
@@ -281,13 +224,14 @@ Lumine2/
 │   ├── install.sh
 │   ├── start.sh
 │   └── LICENSE                   Apache 2.0
-└── client/                       Windows game client
+└── client/                       Windows and Linux game client
     ├── docs/                     Installation · Configuration
     ├── lumine2_client/           Capture, focus, input and evaluation loop
     ├── prompts/                  Game prompts (games/) & mode templates (modes/)
     ├── tests/                    Package and installer tests
     ├── config.json               Task and game settings
     ├── install.ps1
+    ├── install.sh
     └── run.py                    Python command-line entry
 ```
 
@@ -310,3 +254,19 @@ Lumine2/
 ---
 
 > Looking for our previous work? See **Lumine 1** ([Project Page](https://www.lumine-ai.org/) · [Technical Report](https://arxiv.org/abs/2511.08892)).
+
+## FAQ
+
+### The model performs well in the open world but struggles to click buttons in GUI screens, especially when the mouse moves very quickly. What should I check?
+
+First, make sure your runtime settings are correct:
+
+1. **Resolution: 1080p (1920×1080).**
+2. **Windows display scaling: 100%.**
+3. **Use the default mouse sensitivity in both Windows and the game.** If you have changed either setting, restore it to its default.
+4. **Disable Windows “Enhance pointer precision.”** On Windows 11, open **Settings → Bluetooth & devices → Mouse** and set **Enhance pointer precision** to **Off**.
+
+> [!IMPORTANT]
+> **The last step is especially easy to overlook—make sure this setting is Off!** Restoring the default mouse sensitivity in Windows and the game does not replace disabling this option separately. It adjusts pointer displacement based on mouse movement speed, which can cause the model to overshoot GUI targets and struggle to click buttons accurately.
+
+On Linux, the equivalent is a **flat** pointer acceleration profile for the client's virtual mouse; see the [Linux guide](client/docs/INSTALL.md#linux).

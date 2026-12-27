@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 from PIL import Image
@@ -64,6 +64,48 @@ class EndpointTests(unittest.TestCase):
             "_cuda_sync": lambda: None,
         })
         return ns, state, ex, HTTPException
+
+    def test_health_reports_the_executor_device_without_querying_cuda_per_request(self):
+        ns, _, ex, _ = self._build_http_env()
+        ex.kv_seq.device = torch.device("cuda:1")
+        ex.tp_size, ex.tp_rank = 2, 0
+        expected_uuid = "GPU-12345678-1234-5678-9abc-123456789abc"
+        properties = SimpleNamespace(
+            name="Selected NVIDIA GPU", uuid=expected_uuid.removeprefix("GPU-"),
+            pci_domain_id=0, pci_bus_id=33, pci_device_id=0,
+        )
+        processor = SimpleNamespace(
+            image_processor=SimpleNamespace(patch_size=16, merge_size=2, temporal_patch_size=2),
+            tokenizer=object(),
+        )
+        ns.update(GraphExecutor=Mock(return_value=ex), _warmup_and_arm_executor=Mock())
+        with (
+            patch.object(ns["engine"], "load_weights"),
+            patch.object(ns["AutoProcessor"], "from_pretrained", return_value=processor),
+            patch.object(ns["special_tokens"], "validate"),
+            patch.object(torch.cuda, "Event"),
+            patch.object(torch.version, "hip", None),
+            patch.object(torch.cuda, "get_device_properties", return_value=properties) as get_properties,
+        ):
+            ns["init_engine"]()
+            get_properties.assert_called_once_with(1)
+            report = asyncio.run(ns["health"]())
+            self.assertEqual(report["gpu"], "Selected NVIDIA GPU")
+            self.assertEqual(report["gpu_uuid"], expected_uuid)
+            self.assertEqual(report["gpu_device_index"], 1)
+            self.assertEqual(report["gpu_pci_address"], "0000:21:00")
+            self.assertEqual((report["tp_size"], report["tp_rank"]), (2, 0))
+            get_properties.assert_called_once_with(1)
+
+    def test_device_metadata_accepts_missing_optional_properties(self):
+        ns, _, _, _ = self._build_http_env()
+        with (
+            patch.object(torch.version, "hip", "7.0"),
+            patch.object(torch.cuda, "get_device_properties", return_value=SimpleNamespace(name="AMD GPU")),
+        ):
+            report = ns["_describe_gpu"](torch.device("cuda:0"))
+        self.assertEqual(report, {"gpu": "AMD GPU", "gpu_uuid": None, "gpu_device_index": 0,
+                                  "gpu_pci_address": None})
 
     def test_concurrent_chat_reset_get_409_while_health_is_lock_free_during_sse(self):
         ns, state, ex, HTTPException = self._build_http_env()

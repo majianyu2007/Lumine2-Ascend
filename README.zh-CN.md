@@ -37,7 +37,7 @@
 - **强零样本跨游戏泛化：** 在从未见过训练数据的情况下，零样本完整通关《赛博朋克 2077：往日之影》资料片主线。在覆盖多品类的 **35 款评测游戏**（含 **14 款训练外游戏**，如《崩坏：星穹铁道》《影之刃零》）中均能持续推进数小时剧情。
 - **消费级显卡就能跑：** 可在**单张 RTX 5090 D v2（24 GB）**上与游戏同卡实时共跑（5 Hz 视觉观测、30 Hz 键鼠输出，200 ms 实时预算），满上下文峰值显存仅 **14.1 GB**，同卡共跑《原神》平均单步仅 **136 ms**。
 - **双时间尺度记忆与双模式运行：** [SASH](server/docs/ARCHITECTURE.zh-CN.md) 在 128K 上下文内同时保留 **24 秒近期画面** 与 **15 轮跨分钟推理情节**；支持 **Adaptive Thinking（动态思考）** 与 **Instant（低延迟纯动作）** 两种模式。
-- **全栈开放生态：** 开源实时推理引擎（`server/`）、Windows 实时评测客户端（`client/`）、覆盖 **134 款游戏共 8,788 小时**的 [1080p@60Hz 游戏数据集](https://huggingface.co/datasets/LumineResearch/Lumine2-data) 以及 [Lumine2](https://huggingface.co/LumineResearch/Lumine2) 与 [Lumine2-EN](https://huggingface.co/LumineResearch/Lumine2-EN) 两个模型权重。
+- **全栈开放生态：** 开源实时推理引擎（`server/`）、支持 Windows 并实验性支持 Linux 的实时评测客户端（`client/`）、覆盖 **134 款游戏共 8,788 小时**的 [1080p@60Hz 游戏数据集](https://huggingface.co/datasets/LumineResearch/Lumine2-data) 以及 [Lumine2](https://huggingface.co/LumineResearch/Lumine2) 与 [Lumine2-EN](https://huggingface.co/LumineResearch/Lumine2-EN) 两个模型权重。
 
 ## 组件与系统要求
 
@@ -45,12 +45,12 @@
   <tr>
     <td width="50%" align="center" valign="top">
       <h3 align="center">Lumine 2 Server</h3>
-      <p align="center">实时 FP8 推理引擎<br>SASH 上下文管理 · OpenAI 兼容接口<br><sub>Linux / WSL2 · Python 3.13 · CUDA 13.0 / 13.3</sub></p>
+      <p align="center">实时 FP8 推理引擎<br>SASH 上下文管理 · OpenAI 兼容接口<br><sub>Linux / WSL2 / 原生 Windows · Python 3.13</sub></p>
       <p align="center"><a href="server/README.zh-CN.md">了解组件</a> · <a href="server/docs/INSTALL.zh-CN.md">安装指南</a> · <a href="server/docs/API.zh-CN.md">API 接口</a></p>
     </td>
     <td width="50%" align="center" valign="top">
       <h3 align="center">Lumine 2 Client</h3>
-      <p align="center">画面捕获与系统级键鼠执行<br>可编辑游戏提示词<br><sub>Windows · Python 3.10+</sub></p>
+      <p align="center">画面捕获与系统级键鼠执行<br>可编辑游戏提示词<br><sub>Windows · Linux（实验性） · Python 3.10+</sub></p>
       <p align="center"><a href="client/README.zh-CN.md">了解组件</a> · <a href="client/docs/INSTALL.zh-CN.md">安装指南</a> · <a href="client/docs/CONFIGURATION.zh-CN.md">配置附录</a></p>
     </td>
   </tr>
@@ -58,8 +58,8 @@
 
 | 组件 | 操作系统 | Python | 硬件与运行环境 |
 |---|---|---|---|
-| **服务端**（`server/`） | Linux `x86_64`（Ubuntu 22.04/24.04 或 WSL2） | 3.13 | NVIDIA **RTX 5090** 或 **H100**（目前仅在这两款显卡上完成适配与测试，其他型号不保证可用）；CUDA **13.0 / 13.3**；建议显存 ≥ 16 GB（推荐 24 GB 及以上）。 |
-| **客户端**（`client/`） | Windows 10 / 11 | 3.10+ | 已运行的 PC 游戏 + 可访问的推理服务（本地 WSL2 或远端 Linux 服务器）。 |
+| **服务端**（`server/`） | Linux `x86_64`（Ubuntu 22.04/24.04 或 WSL2），或[原生 Windows `x64`](server/docs/INSTALL.zh-CN.md#native-windows)（免编译） | 3.13 | NVIDIA **RTX 50 系（SM120）**、**H100（SM90）**或 **RTX 40 系（SM89）**；Linux/WSL2 需 CUDA **13.0 / 13.3**（原生 Windows 无需安装）；建议显存 ≥ 16 GB（推荐 24 GB 及以上）。 |
+| **客户端**（`client/`） | Windows 10 / 11；Linux 桌面（[实验性](client/docs/INSTALL.zh-CN.md#linux)） | 3.10+ | 已运行的 PC 游戏 + 可访问的推理服务（本机原生 Windows、WSL2 或 Linux，或远端 Linux 服务器）。 |
 
 **实时推理速度与显存占用**（每 200 ms 输入一帧新画面，常规动作需在 **200 ms** 内返回）：
 
@@ -75,7 +75,19 @@
 
 ## 快速开始
 
-以单台 **RTX 5090 D v2 Windows 电脑**为例：游戏和 Client 在 Windows 原生运行，Server 通过 WSL2 使用 Linux 推理依赖。**首次安装一次，以后只需启动服务再用 Python 运行客户端。** 若使用独立 Linux GPU 服务器，则无需 WSL2（见[分机部署说明](#remote-server)）。
+<a id="native-windows-server"></a>
+<a id="remote-server"></a>
+
+**选择部署方式。** 下文步骤对应默认方案：单台 Windows 电脑，Server 运行在 WSL2 中。其他方案请按对应行操作。
+
+| 部署方式 | Server | Client | 状态 | 步骤 |
+|---|---|---|---|---|
+| 单台 Windows 电脑（默认） | WSL2 | Windows | 支持 | 下文第 1–3 步 |
+| 单台 Windows 电脑，不装 WSL2 | 原生 Windows | Windows | 尚未在各型号机器上经过充分测试；如遇问题，建议改用默认方案 | 用[原生 Windows 安装](server/docs/INSTALL.zh-CN.md#native-windows)代替第 2 步 |
+| Windows 电脑 + 独立 Linux GPU 服务器（局域网或远程） | Linux，无需 WSL2 | Windows | 支持 | 在 Linux 服务器上执行第 2 步，在 Windows 上执行第 3 步，并将 `MODEL_API_URL` 指向服务器地址；详见[部署方式说明](server/README.zh-CN.md#deployment)与[连接配置](client/docs/CONFIGURATION.zh-CN.md#connection) |
+| Linux 桌面 | Linux，本机或远程 | Linux（Wayland / X11） | 实验性 | 用 [Linux 指南](client/docs/INSTALL.zh-CN.md#linux)代替第 3 步。若连接远程服务器，请将 `MODEL_API_URL` 中的 `127.0.0.1` 替换为服务器的 IP 地址或主机名。 |
+
+以单台 **RTX 5090 D v2 Windows 电脑**为例：游戏和 Client 在 Windows 原生运行，Server 通过 WSL2 使用 Linux 推理依赖。**首次安装一次，以后只需启动服务再用 Python 运行客户端。**
 
 <a id="prepare"></a>
 
@@ -90,7 +102,7 @@ cd Lumine2
 
 - **显卡驱动：** 安装支持 CUDA on WSL 的 [NVIDIA Windows 驱动](https://docs.nvidia.com/cuda/wsl-user-guide/index.html)（**切勿**在 WSL2 内单独安装 Linux 显卡驱动）。同机部署时游戏与推理共享显存，容量说明见[环境与显存说明](server/docs/INSTALL.zh-CN.md#step-1)。
 - **模型权重：** 从 Hugging Face 下载 [Lumine2](https://huggingface.co/LumineResearch/Lumine2) 或 [Lumine2-EN](https://huggingface.co/LumineResearch/Lumine2-EN)，安装 Server 时填入模型所在目录。Lumine2 是技术报告中的模型，报告中的所有结果均来自它，即使游戏界面为英文通常也用中文思考；Lumine2-EN 训练配方和数据相同，但提高了英文数据比例，搭配英文 system prompt 和英文 HUD 时用英文思考，尚未像 Lumine2 那样经过全面评测，更推荐英语用户使用。两者共用同一套 Server 与 Client。例如使用 Hugging Face CLI（需先安装 `huggingface_hub`）：`hf download LumineResearch/Lumine2 --local-dir ~/models/Lumine2`。
-- **WSL2（仅单机部署需要）：** 在**管理员权限的 Windows PowerShell** 中执行（已有 Ubuntu 24.04 / WSL2 可跳过）：
+- **WSL2（仅默认方案需要）：** 在**管理员权限的 Windows PowerShell** 中执行（已有 Ubuntu 24.04 / WSL2 可跳过）：
 
 ```powershell
 wsl --install -d Ubuntu-24.04
@@ -114,6 +126,14 @@ bash start.sh --idle-reset-secs 3600
 ```
 
 等待终端出现 **`Uvicorn running on ...:8000`** 后保持此终端运行。
+
+如需复现技术报告中的完整表现，可在启动 Server 前设置以下环境变量；相比默认的 FP8 KV 缓存，BF16 KV 缓存可略微提升游戏表现，但会占用更多显存并增加推理耗时，通常需要在专业级显卡上使用：
+
+```ini
+KV_CACHE_DTYPE=bf16
+```
+
+例如：`KV_CACHE_DTYPE=bf16 bash start.sh --idle-reset-secs 3600`。
 
 <details>
 <summary>备注：启动参数、运行模式与速度调优</summary>
@@ -167,91 +187,14 @@ $env:MODEL_API_URL="http://127.0.0.1:8000/v1/chat/completions"
 
 </details>
 
-<a id="remote-server"></a>
-
-<details>
-<summary>可选：Windows 客户端 + 独立 Linux GPU 服务器（无需 WSL2）</summary>
-
-在远端 Linux GPU 服务器的 `Lumine2/server/` 目录直接安装并启动服务：
-
-```bash
-bash install.sh --model-path /path/to/model
-bash start.sh --idle-reset-secs 3600
-```
-
-在 Windows 端完成 `client/` 安装并打开游戏后，将 `MODEL_API_URL` 指向远端服务器地址与端口：
-
-```powershell
-$env:MODEL_API_URL="http://192.168.1.10:8000/v1/chat/completions"
-.\.venv\Scripts\python.exe run.py `
-  --process-name "Cyberpunk2077.exe" `
-  --game "cyberpunk_2077_cn" `
-  --instruction "推进游戏主线剧情" `
-  --execution-data-path "execution_data/cyberpunk2077_run1.jsonl"
-```
-
-将 `192.168.1.10:8000` 替换为服务器实际可访问地址与端口。详见[连接配置](client/docs/CONFIGURATION.zh-CN.md#connection)与[部署方式说明](server/README.zh-CN.md#deployment)。
-
-</details>
-
 <a id="output-format"></a>
-
-## Special Token 与输出格式
-
-Lumine 2 在 Qwen3.5 词表上新增了 5 个特殊 token。图像和对话轮次沿用 Qwen3.5 自带的 token（`<|vision_start|>`、`<|image_pad|>`、`<|vision_end|>`、`<|im_start|>`、`<|im_end|>`）。
-
-| Token | 作用 |
-|---|---|
-| `<\|thought_start\|>` / `<\|thought_end\|>` | 包裹思考内容（仅 Adaptive Thinking 模式） |
-| `<\|action_start\|>` / `<\|action_end\|>` | 包裹动作；每一步都以且仅以一个动作结束，`<\|action_end\|>` 同时作为解码终止符 |
-| `<\|action_sep\|>` | 分隔鼠标字段和 6 个按键切片 |
-
-每一步生成的**第一个 token** 决定模式：输出 `<|thought_start|>` 表示先思考再行动，输出 `<|action_start|>` 表示直接行动。
-
-**直接行动**（大多数步；Instant 模式下的每一步）：
-
-```text
-<|action_start|>24 -6 0<|action_sep|> W Shift<|action_sep|> W Shift<|action_sep|> W Shift<|action_sep|> W Shift<|action_sep|> W<|action_sep|> W<|action_end|>
-```
-
-**先思考，再行动**（局势变化或需要调整计划时）：
-
-```text
-<|thought_start|>对话已结束，任务标记指向右侧的电梯。先向右转身走到电梯面板前，再按 F 呼叫电梯。<|thought_end|><|action_start|>180 0 0<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_sep|> W<|action_end|>
-```
-
-以上两例为模型在《赛博朋克 2077》中的示意输出。Lumine2 即使在英文界面的游戏中也通常用中文思考；如需英文思考，请使用 Lumine2-EN。第一个例子中，视角略向右上转动，同时前 4 个切片（133 ms）按住 W 和 Shift 冲刺前进，后 2 个切片（67 ms）只按 W 步行前进。
-
-**两种输出分别在什么情况下出现：**
-
-| 服务端模式 | 直接行动 | 先思考，再行动 |
-|---|---|---|
-| **Adaptive Thinking**（默认，`--reasoning`） | 默认情况；模型自行选择以 `<\|action_start\|>` 开头 | 模型自行选择以 `<\|thought_start\|>` 开头；若连续 `--force-thinking-steps − 1` 步（默认 119 步，约 24 秒）没有思考，服务端也会强制触发 |
-| **Instant**（`--no-reasoning`，或请求中设置 `action_only: true`） | 始终如此；服务端将首个 token 固定为 `<\|action_start\|>` | 不会出现；思考 token 被禁止 |
-
-思考的那一步会作为片段（episode）存入情节记忆（默认最多 15 个），在后续步骤中作为上下文输入，详见 [SASH](server/docs/ARCHITECTURE.zh-CN.md)。请求与响应接口见 [API 文档](server/docs/API.zh-CN.md)。
-
 <a id="action-space"></a>
+<a id="special-token-与输出格式"></a>
+<a id="动作空间与按键"></a>
 
-## 动作空间与按键
+## 输出格式与动作空间
 
-每个动作覆盖接下来的 200 ms：`dx dy wheel` 是这一步内鼠标的相对位移和滚轮量，之后是 6 个 33 ms 的按键切片，实现 30 Hz 键盘控制。每个切片列出按住的键，以空格开头；空切片表示不按任何键。连续切片中出现的键保持按住，未列出的键则松开。Client 在 Windows 上以系统级键鼠事件执行。
-
-动作词表共 85 个键：
-
-| 类别 | 支持的按键 |
-|---|---|
-| 鼠标移动 | 相对位移 `dx` / `dy`（每步 ±10,000；dx > 0 向右，dy > 0 向下），滚轮（±120；> 0 向上滚） |
-| 鼠标按键 | `LB` `RB` `MB`（左键 / 右键 / 中键） |
-| 字母与数字 | `A`–`Z`、`Zero`–`Nine`（数字键 0–9） |
-| 功能键 | `F1`–`F12` |
-| 控制键 | `Esc` `Tab` `Caps` `Shift` `Ctrl` `Alt` `RShift` `RCtrl` `RAlt` `Space` `Enter` `Backspace` |
-| 编辑与导航键 | `Insert` `Delete` `Home` `End` `PageUp` `PageDown` `Up` `Down` `Left` `Right` `PrintScreen` |
-| 符号键 | `;` `=` `,` `-` `.` `/` `` ` `` `[` `\` `]` `'` |
-
-- **游戏键位：** 各键在游戏中的作用由该游戏的 system prompt 给出（[client/prompts/games/](client/prompts/games/) 中的按键说明部分）。内置提示词均基于游戏的**默认键位**；若在游戏中改过键位，请同步修改提示词。新增游戏时，请用上表中的按键名称写明操作方式（见[新增游戏指南](client/docs/CONFIGURATION.zh-CN.md#prompts)）。
-- **操作者按键：** 按 **Ctrl+F12**（全局热键）或在客户端终端按 **Ctrl+C** 即可停止。模型本身不需要这两个组合键；若模型自己按下 Ctrl+F12，运行会安全停止。
-- **协议细节：** 按键名不区分大小写，定义见 [action_protocol.py](client/lumine2_client/model/action_protocol.py)；格式不合法的动作不会被部分执行：该步不发送任何输入，连续多次不合法时客户端会重置模型上下文。
+模型每一步返回可选的思考内容和一个动作，动作覆盖接下来的 200 ms：鼠标的相对位移和滚轮量，之后是 6 个 33 ms 的按键切片，动作词表共 85 个键。Special token、两种输出格式和完整按键列表见 [API 使用指南](server/docs/API.zh-CN.md#output-format)。
 
 <a id="documentation"></a>
 
@@ -264,7 +207,7 @@ Lumine 2 在 Qwen3.5 词表上新增了 5 个特殊 token。图像和对话轮�
 | [03 · 服务端配置](server/docs/CONFIGURATION.zh-CN.md) | 推理参数、SASH 窗口与计算后端设置 |
 | [04 · 客户端配置](client/docs/CONFIGURATION.zh-CN.md) | 任务指令、按键、模式与新增游戏提示词 |
 | [05 · 架构与实现](server/docs/ARCHITECTURE.zh-CN.md) | SASH 结构图、缓存复用与推理引擎细节 |
-| [06 · API 接口](server/docs/API.zh-CN.md) | 请求格式、响应示例与自定义客户端接入 |
+| [06 · API 接口](server/docs/API.zh-CN.md) | 请求格式、响应示例、输出格式、动作空间与自定义客户端接入 |
 
 <details>
 <summary>目录结构</summary>
@@ -281,13 +224,14 @@ Lumine2/
 │   ├── install.sh
 │   ├── start.sh
 │   └── LICENSE                   Apache 2.0
-└── client/                       Windows 游戏客户端
+└── client/                       Windows 与 Linux 游戏客户端
     ├── docs/                     安装 · 配置
     ├── lumine2_client/           画面捕获、窗口聚焦、键鼠输入与评测循环
     ├── prompts/                  游戏提示词（games/）与模式模板（modes/）
     ├── tests/                    包结构与安装脚本测试
     ├── config.json               任务与游戏配置
     ├── install.ps1
+    ├── install.sh
     └── run.py                    Python 命令行入口
 ```
 
@@ -310,3 +254,19 @@ Lumine2/
 ---
 
 > 查找前作？请参阅 **Lumine 1**（[项目主页](https://www.lumine-ai.org/) · [技术报告](https://arxiv.org/abs/2511.08892)）。
+
+## FAQ
+
+### 模型在大世界中表现正常，但在 GUI 页面难以准确点击按钮，尤其是鼠标移动很快时，该怎么办？
+
+请先检查运行设置是否正确：
+
+1. **分辨率：1080p（1920×1080）。**
+2. **Windows 显示缩放：100%。**
+3. **Windows 和游戏内的鼠标灵敏度均使用默认值。** 如果曾调整过任意一处，请恢复默认设置。
+4. **关闭 Windows 的“增强指针精度”（Enhance pointer precision）。** 在 Windows 11 中，打开**“设置” → “蓝牙和其他设备” → “鼠标”**，直接将**“增强指针精度”**开关设为**“关”**。
+
+> [!IMPORTANT]
+> **最后一步非常容易被忽视，请务必确认已关闭！** 即使 Windows 和游戏内的鼠标灵敏度都已恢复默认，也需要单独关闭此选项。它会根据鼠标移动速度调整指针位移，可能导致模型在 GUI 中移动过头、难以准确点击按钮。
+
+在 Linux 上，对应的设置是把客户端虚拟鼠标的指针加速配置设为**平坦（flat）**，详见 [Linux 指南](client/docs/INSTALL.zh-CN.md#linux)。

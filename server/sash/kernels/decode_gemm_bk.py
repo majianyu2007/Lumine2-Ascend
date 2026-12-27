@@ -20,6 +20,21 @@ _CONFIGS = {
     (1, 4096, 8192):  (32, 512, 3, 4),
 }
 
+# AMD ROCm (RDNA3 / 64 KB LDS) safe tuned configs: (BLOCK_N, BLOCK_K, num_stages, num_warps)
+_IS_ROCM = getattr(torch.version, "hip", None) is not None
+_ROCM_CONFIGS = {
+    (4, 4096, 12288): (32, 128, 2, 4),
+    (4, 4096, 4096):  (32, 128, 2, 4),
+    (4, 24576, 4096): (64, 128, 2, 4),
+    (4, 12352, 4096): (64, 128, 2, 4),
+    (4, 10240, 4096): (64, 128, 2, 4),
+    (1, 4096, 12288): (32, 128, 2, 4),
+    (1, 4096, 4096):  (32, 128, 2, 4),
+    (1, 24576, 4096): (64, 128, 2, 4),
+    (1, 10240, 4096): (64, 128, 2, 4),
+    (1, 4096, 8192):  (32, 128, 2, 4),
+}
+
 # Hopper SM90 (H100 NVL, 132 SMs) L2-cold deterministic configs keyed by (N, K)
 # for ALL decode token counts 1 <= M <= 4 (eliminates M=2,3 unaligned fallback cliff):
 # (BLOCK_N, BLOCK_K, num_stages, num_warps, SPLIT_K)
@@ -512,7 +527,7 @@ def fp8w_bf16a_gemm(x, w_fp8, w_scale):
                     SPLIT_K=split_k, BLOCK_N=256, num_warps=4)
             return out.reshape(*orig[:-1], n)
 
-    cfg = _CONFIGS.get((m, n, k))
+    cfg = (_ROCM_CONFIGS if _IS_ROCM else _CONFIGS).get((m, n, k))
     if cfg is None:
         return _original(x, w_fp8, w_scale)
     assert w_fp8.dtype == torch.float8_e4m3fn

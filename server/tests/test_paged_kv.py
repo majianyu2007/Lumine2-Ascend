@@ -15,7 +15,11 @@ def _has_cuda():
 
 
 def _has_sm120_fmha():
-    if not _has_cuda() or torch.cuda.get_device_capability() != (12, 0):
+    if (
+        not _has_cuda()
+        or getattr(torch.version, "hip", None) is not None
+        or torch.cuda.get_device_capability() != (12, 0)
+    ):
         return False
     try:
         from sash.kernels import sm120_fmha
