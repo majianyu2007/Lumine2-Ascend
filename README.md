@@ -20,6 +20,7 @@
 > - **Measured on 4× Ascend 910 (`d801`, `TP=4` Full FP16, zero quantization loss, `cos=0.999991`, 720p Genshin Impact CN):**
 >   - **64K E2E (`test_npu_e2e.py`):** Warm Prefill **`213.6–218.9 ms`**, 3-step MTP Decode **`60.5–62.7 ms` (`20.6 ms/step`)**, NPU wall **`275.1–281.3 ms` (3.6 Hz)**, Server `total_ms` **`337.3–349.9 ms`**, Client HTTP avg **`359.9 ms` (~2.8 Hz, `2.7×` faster than initial FP16 port)**; Thinking **`36.8 ms/step`** (`1.47 s`), SASH compaction **`167.6 ms`**, peak HBM **`9.32 GiB`** (`9.16 / 4.26 / 3.81 / 3.81 GiB`), 0 grammar retries.
 >   - **128K `sash.bench --smoke` (`MAX_LEN=131072`):** Peak HBM **`10.06 / 32.00 GiB`**, `Golden First-Token = PASS` (`cos=0.999052, top1=True, top5=1.00`), `Zero-JIT = PASS`; Action E2E p50 **`372.0 ms` (1K) / `361.6 ms` (32K) / `438.7 ms` (120K)**; Reasoning **`10.68–13.07 ms/tok` (76–94 tok/s)**.
+>   - **Live *Genshin Impact* Gameplay Verification (347 continuous steps, KV `3.2K→56.6K`, 0 errors / 0 grammar retries):** Warm Action pure NPU **`269.8 ms` min / `350.7 ms` p50**, Server **`411.2 ms` p50** (incl. ~53 ms CPU JPEG decode); 13 live Adaptive Thinking turns averaged **`858.1 ms` (<1 s)**, autonomously opening the map (`M`), clicking the Dragonspine waypoint to teleport, exploring camps, and navigating cliffs/enemies.
 > - **Quick Start (Ascend 910):** `cd server && bash install_npu.sh && MODEL_PATH=/path/to/Lumine2 TP_SIZE=4 ./start_npu.sh` (set `TP_SIZE=1`, `2`, or `4`). See full details and 6-config benchmarks in [server/docs/ASCEND910.zh-CN.md](server/docs/ASCEND910.zh-CN.md).
 
 ---
