@@ -195,9 +195,10 @@ public:
         LocalTensor<float> cap80Hv    = f32[G32_CAP80_HV];
 
         // 1. Load persistent state S [128, 128] FP32 and per-head constants A_log, dt_bias
+        const int32_t hvPad16 = (hv + 15) & ~15;
         DataCopy(sLocal, stateGm, GDN_S_ELEMS);
-        DataCopy(aLogHalf, aLogGm, hv);
-        DataCopy(dtBiasHalf, dtBiasGm, hv);
+        DataCopy(aLogHalf, aLogGm, hvPad16);
+        DataCopy(dtBiasHalf, dtBiasGm, hvPad16);
 
         Duplicate(onesHv, 1.0f, GDN_MAX_HV);
         Duplicate(zerosHv, 0.0f, GDN_MAX_HV);
@@ -207,12 +208,12 @@ public:
         WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
         // Precompute -exp(A_log) and FP32 dt_bias once across all 4 steps
-        Cast(aLogF, aLogHalf, RoundMode::CAST_NONE, hv);
-        Cast(dtBiasF, dtBiasHalf, RoundMode::CAST_NONE, hv);
+        Cast(aLogF, aLogHalf, RoundMode::CAST_NONE, hvPad16);
+        Cast(dtBiasF, dtBiasHalf, RoundMode::CAST_NONE, hvPad16);
         PipeBarrier<PIPE_V>();
-        Exp(tmpHv, aLogF, hv);
+        Exp(tmpHv, aLogF, hvPad16);
         PipeBarrier<PIPE_V>();
-        Muls(negExpAF, tmpHv, -1.0f, hv);
+        Muls(negExpAF, tmpHv, -1.0f, hvPad16);
         PipeBarrier<PIPE_V>();
 
         // 2. Run 4-token recurrence keeping S [128, 128] FP32 resident in UB
@@ -228,8 +229,8 @@ public:
             const uint64_t kOff = static_cast<uint64_t>(t) * kTStride + static_cast<uint64_t>(iH) * GDN_D;
             const uint64_t vOff = static_cast<uint64_t>(t) * vTStride + static_cast<uint64_t>(iHv) * GDN_D;
 
-            DataCopy(aHalf, aGm[aOff], hv);
-            DataCopy(bHalf, bGm[bOff], hv);
+            DataCopy(aHalf, aGm[aOff], hvPad16);
+            DataCopy(bHalf, bGm[bOff], hvPad16);
             DataCopy(qHalf, qGm[qOff], GDN_D);
             DataCopy(kHalf, kGm[kOff], GDN_D);
             DataCopy(vHalf, vGm[vOff], GDN_D);
@@ -238,8 +239,8 @@ public:
             WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
             // Stage B: FP16 -> FP32 cast and gate/norm preprocessing
-            Cast(aF, aHalf, RoundMode::CAST_NONE, hv);
-            Cast(bF, bHalf, RoundMode::CAST_NONE, hv);
+            Cast(aF, aHalf, RoundMode::CAST_NONE, hvPad16);
+            Cast(bF, bHalf, RoundMode::CAST_NONE, hvPad16);
             Cast(qF, qHalf, RoundMode::CAST_NONE, GDN_D);
             Cast(kF, kHalf, RoundMode::CAST_NONE, GDN_D);
             Cast(vF, vHalf, RoundMode::CAST_NONE, GDN_D);

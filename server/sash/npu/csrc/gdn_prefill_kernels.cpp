@@ -222,20 +222,21 @@ extern "C" __global__ __aicore__ void gdn_prefill_preproc_kernel(
     LocalTensor<half>  outQge     = ub[98304].ReinterpretCast<half>();    //  4096 B
     LocalTensor<half>  outKdec    = ub[102400].ReinterpretCast<half>();   //  4096 B
 
-    DataCopy(aLogH, aLogGm, HV);
-    DataCopy(dtBiasH, dtBiasGm, HV);
+    const uint32_t hvPad16 = (HV + 15u) & ~15u;
+    DataCopy(aLogH, aLogGm, hvPad16);
+    DataCopy(dtBiasH, dtBiasGm, hvPad16);
     Duplicate(zerosC, 0.0f, GDNP_MAX_C);
     Duplicate(onesC, 1.0f, GDNP_MAX_C);
     Duplicate(cap80C, 80.0f, GDNP_MAX_C);
     SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
     WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
 
-    Cast(aLogF, aLogH, RoundMode::CAST_NONE, HV);
-    Cast(dtBiasF, dtBiasH, RoundMode::CAST_NONE, HV);
+    Cast(aLogF, aLogH, RoundMode::CAST_NONE, hvPad16);
+    Cast(dtBiasF, dtBiasH, RoundMode::CAST_NONE, hvPad16);
     PipeBarrier<PIPE_V>();
-    Exp(negExpAF, aLogF, HV);
+    Exp(negExpAF, aLogF, hvPad16);
     PipeBarrier<PIPE_V>();
-    Muls(negExpAF, negExpAF, -1.0f, HV);
+    Muls(negExpAF, negExpAF, -1.0f, hvPad16);
     SetFlag<HardEvent::V_S>(EVENT_ID0);
     WaitFlag<HardEvent::V_S>(EVENT_ID0);
 
@@ -254,17 +255,17 @@ extern "C" __global__ __aicore__ void gdn_prefill_preproc_kernel(
         if (valid > 0) {
             DataCopyParams abIn;
             abIn.blockCount = static_cast<uint16_t>(valid);
-            abIn.blockLen = static_cast<uint16_t>(HV / 16);
-            abIn.srcStride = static_cast<uint16_t>((a_stride - HV) / 16);
+            abIn.blockLen = static_cast<uint16_t>(hvPad16 / 16);
+            abIn.srcStride = static_cast<uint16_t>((a_stride - hvPad16) / 16);
             abIn.dstStride = 0;
             DataCopy(aBulkH, aGm[(uint64_t)tBase * a_stride], abIn);
-            abIn.srcStride = static_cast<uint16_t>((b_stride - HV) / 16);
+            abIn.srcStride = static_cast<uint16_t>((b_stride - hvPad16) / 16);
             DataCopy(bBulkH, bGm[(uint64_t)tBase * b_stride], abIn);
             SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
             WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
             for (uint32_t t = 0; t < valid; ++t) {
-                aChunkF.SetValue(t, static_cast<float>(aBulkH.GetValue(t * HV + hv)));
-                bChunkF.SetValue(t, static_cast<float>(bBulkH.GetValue(t * HV + hv)));
+                aChunkF.SetValue(t, static_cast<float>(aBulkH.GetValue(t * hvPad16 + hv)));
+                bChunkF.SetValue(t, static_cast<float>(bBulkH.GetValue(t * hvPad16 + hv)));
             }
         }
         for (uint32_t t = valid; t < C; ++t) {

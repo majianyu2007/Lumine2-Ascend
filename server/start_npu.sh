@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Launch Lumine 2 SASH server on Huawei Ascend 910 (d801 / dav-c100).
-# Defaults to Adaptive Thinking mode (--reasoning) on 0.0.0.0:8000 with a 32 GB HBM-safe
-# 52-frame pure-sawtooth action window (no 65K KV overflow) and full-precision Tier 5 FP16 NZ
-# (ASCEND_W8A8=0, ~21.2 GiB peak HBM, min_cos=0.999978); pass --no-reasoning for Instant test mode.
+# Launch Lumine 2 SASH server on Huawei Ascend 910 (d801 / dav-c100), supporting TP=1 / TP=2 / TP=4.
+# Defaults to Adaptive Thinking mode (--reasoning) on 0.0.0.0:8000 with a 48-frame action window
+# and full-precision Tier 6 Ascend C FP16 Cube (ASCEND_W8A8=0, TP=4 peak 9.3 GiB / TP=1 peak 21.0 GiB);
+# set TP_SIZE=4 (or TP_SIZE=2) for multi-NPU Direct PCIe P2P acceleration, or pass --no-reasoning for Instant mode.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -25,7 +25,14 @@ if [ ! -d "$MODEL_PATH" ]; then
     echo "        Set MODEL_PATH=/path/to/Lumine2 before running ./start_npu.sh" >&2
     exit 1
 fi
-export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0}"
+export TP_SIZE="${TP_SIZE:-1}"
+if [ -z "${ASCEND_RT_VISIBLE_DEVICES:-}" ]; then
+    case "$TP_SIZE" in
+        4) export ASCEND_RT_VISIBLE_DEVICES="0,1,2,3" ;;
+        2) export ASCEND_RT_VISIBLE_DEVICES="0,1" ;;
+        *) export ASCEND_RT_VISIBLE_DEVICES="0" ;;
+    esac
+fi
 export ASCEND_DEVICE="${ASCEND_DEVICE:-npu:0}"
 export ASCEND_USE_NZ="${ASCEND_USE_NZ:-1}"
 export ASCEND_W8A8="${ASCEND_W8A8:-0}"

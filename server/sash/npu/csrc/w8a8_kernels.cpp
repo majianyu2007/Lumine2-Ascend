@@ -169,7 +169,12 @@ extern "C" __global__ __aicore__ void w8a8_decode_fused_kernel(
     uint32_t kChunk = (K <= K_CHUNK_MAX) ? K : K_CHUNK_MAX;
 
     uint32_t a1Bytes = 16 * K;
-    uint32_t kL1 = (K >= 2048) ? 2048 : K;
+    uint32_t kL1 = 2048;
+    if (K < 2048 || (K % 2048) != 0) {
+        if ((K % 1024) == 0) kL1 = 1024;
+        else if ((K % 512) == 0) kL1 = 512;
+        else kL1 = 256;
+    }
     uint32_t b1SingleBytes = kL1 * 128;
 
     TBuf<TPosition::A1> a1Buf;

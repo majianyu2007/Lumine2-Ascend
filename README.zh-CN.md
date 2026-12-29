@@ -9,16 +9,18 @@
 
 <p align="center"><a href="README.md">English</a> · <strong>简体中文</strong> · <a href="server/docs/ASCEND910.zh-CN.md">昇腾 910 详细技术文档</a></p>
 
-> **华为昇腾 910（第一代 `d801` / `dav-c100`，32 GB HBM）原生 NPU 移植**
+> **华为昇腾 910（第一代 `d801` / `dav-c100`，32 GB HBM/卡）多卡原生 NPU 移植（`TP=1 / 2 / 4`）**
 >
-> **Lumine2-Ascend** 将 [LumineResearch/Lumine2](https://github.com/LumineResearch/Lumine2) 实时游戏智能体推理服务端（SASH 引擎 + Qwen3.5-9B）原生移植到 **单卡第一代昇腾 910**（CANN 8.0.0 + Python 3.10 + `torch==2.4.0` + `torch-npu==2.4.0.post2`，零 CUDA / Triton / `transformers 5.x` 依赖），可直接加载官方 `LumineResearch/Lumine2` 权重并与未修改的 Windows `client/` 远程联调（如本地 Windows 玩《原神》）。
+> **Lumine2-Ascend** 将 [LumineResearch/Lumine2](https://github.com/LumineResearch/Lumine2) 实时游戏智能体推理服务端（SASH 引擎 + Qwen3.5-9B）原生移植到 **1 / 2 / 4 卡第一代昇腾 910**（CANN 8.0.0 + Python 3.10 + `torch==2.4.0` + `torch-npu==2.4.0.post2`，零 CUDA / Triton / `transformers 5.x` 依赖），已同步最新上游 `vision_preprocess.py`、`sash.bench` 与 Windows `client/`，直接加载官方 `LumineResearch/Lumine2` 权重。
 >
-> - **核心昇腾深度优化（全量手写 Ascend C `dav-c100` 算子库，15 个融合核）**：统一编译为 `_lumine_ascendc*.so`，基于裸指针 `at_npu::native::OpCommand::RunOpApi` 原生接入异步 TaskQueue（0 字节 HBM 泄漏）并按 `rtGetAiCoreCount()` 动态适配物理核心数：
->   - **视觉与注意力**：手写 **ViT FlashAttention-2 + 2D RoPE**（加载期 `HD=72→96/80` 零填充，27 层提速 **`3.18×`**，整网 ViT 仅 **`100.7 ms`**）、**GQA Prefill FlashAttention-2**（`1.68×`）、**GQA Split-KV FlashDecoding**（`5.24×`，20.9K 长度 8 层总计仅 **`2.37 ms`**）与 **GQA QK-Norm + M-RoPE + 直写 BNSD KV**（Decode 提速 **`12.8×`**）。
->   - **GDN 与逐元素融合**：手写 **GDN Prefill 分块 WY 流水线**（`preproc` + 3 级 Cube 分块求逆 `build_a_inv` + UB 常驻 FP32 状态 `wy_loop`，24 层提速 **`3.98×`**）、**GDN T=4 Decode 片上常驻递推**（`5.4×`）、**Causal Conv1d T=4 + SiLU**、**Plain RMSNorm + SiLU**、宽行 **SwiGLU**、**ViT GELU-tanh** 与 **ViT FP32 LayerNorm**。
->   - **W8A8 INT8×INT8 Cube GEMM**：硬件 `Mmad<int32_t, int8_t, int8_t>`（Decode 高达 **1,020 GB/s**、Prefill **285 TOPS**；默认保留 `mlp.down_proj` 为 FP16 兼顾最高精度，关闭时自动启用零校准 SmoothQuant-lite 对角缩放 `ASCEND_W8A8_SMOOTH_DOWN=1`）。
-> - **单卡昇腾 910（32 GB HBM）实测（720p《原神》中文提示词，`MAX_LEN=65536`）**：全量 Ascend C FP16 32 层 **5/5 贪婪 token 完全一致**（`min_cos=0.999978`）；权重 **13.49 GiB**（64K 常驻 **15.73 GiB** / 32K 常驻 **14.78 GiB**，峰值 **16.88 GiB / 32 GiB**）；720p ViT **`100.7 ms`**（`2.15×`）、32 层 Prefill@20K **`178.9 ms`**（`1.71×`）、32 层 Decode Trunk T=4@20.9K **`20.77 ms`**（`1.51×`）；Warm 动作步（MTP T=4）低至 **`339.0 ms` NPU 墙钟 / `374.8–380.8 ms` 总耗时**（**HTTP 暖态均耗 `410.5 ms`**，较初版 FP16 提速 **`2.39×`**，3 步动作解码仅 **`102.2 ms / 34.1 ms 每步`**）；Adaptive Thinking 思考单步由 `161.2 ms` 降至 **`42.8 ms/步`（提速 `3.77×`）**，43 tok 思考+动作仅 **`1.48 s`**，SASH 异步压缩 **`165.3 ms`**，0 语法重试。
-> - **昇腾 910 快速启动**：`cd server && bash install_npu.sh && MODEL_PATH=/path/to/Lumine2 ./start_npu.sh`（检测到 `bisheng` 自动编译全量 Ascend C 扩展，无编译器时自动回退 PyTorch）。完整架构、5 阶段优化实测与 Windows《原神》联调步骤见 **[server/docs/ASCEND910.zh-CN.md](server/docs/ASCEND910.zh-CN.md)**。
+> - **Tier 6 全栈昇腾优化（22 个手写 Ascend C `dav-c100` 融合核 + C++ 多线程直连 PCIe P2P 引擎）**：统一编译为 `_lumine_ascendc*.so`，0 字节 HBM 滞留泄漏并按 `rtGetAiCoreCount()` 动态适配 30 AI Cores：
+>   - **原生 FP16 Cube GEMM 与 W8A8 Cube（`fp16_gemm_kernels.cpp`、`w8a8_kernels.cpp`）**：手写硬件 `Mmad<float, half, half>` 原生 FP16 Cube GEMM（Decode **1,078–1,430 GB/s**，Prefill 较 `torch_npu` FRACTAL_NZ 快 **1.35×–2.0×**，**`max_diff=0.000000`**），以及 W8A8 INT8×INT8 Cube GEMM（Decode 最高 **1,020 GB/s**、Prefill **285 TOPS**）。
+>   - **C++ 直连 PCIe P2P 张量并行（`tp_engine.cpp`）**：单进程多线程 **`TpEngine`（LLM `TP=1/2/4`）** 与 **`VitTpEngine`（ViT `TP=1/2`）** 全程跑在纯 ACL Stream 上，内置融合通信算子（`AllReduce+Residual+RMSNorm` / `AllReduce+Residual+Bias+FP32 LayerNorm`）与纯 ACL KV 自旋淘汰（`k_cache_spinback_kernel`）。
+>   - **视觉、注意力与 GDN 融合核**：手写 **ViT FlashAttention-2 + 2D RoPE**（`ViT TP=2` 整网仅 **`82.5–86.5 ms`**）、融合 FP32 `* sigmoid(gate)` 的 **GQA Prefill FA2**、参数化 **GQA Split-KV FlashDecoding**（`kv_h=4/2/1`）、支持 `TP=4 HV=8` 的 **GDN Prefill 3 阶段分块 WY**、**GDN T=4 UB 常驻 Decode**、单遍 **Causal Conv1d Prefill + SiLU**（`max_diff=0.000000`）及 **QK-Norm + M-RoPE + 直写 BNSD KV**。
+> - **4 卡昇腾 910（`TP=4` 全精度 FP16，零量化损 `cos=0.999991`，720p《原神》中文）实测**：
+>   - **64K 端到端（`test_npu_e2e.py`）**：Warm Prefill **`213.6–218.9 ms`**、3 步 MTP 动作解码 **`60.5–62.7 ms`（`20.6 ms/步`）**、纯 NPU 耗时 **`275.1–281.3 ms`（3.6 Hz）**、Server `total_ms` **`337.3–349.9 ms`**、端到端 HTTP 均耗 **`359.9 ms`（~2.8 Hz，较初版基线提速 `2.72×`）**；思考单步 **`36.8 ms/步`**（`1.47 s`）、SASH 压缩 **`167.6 ms`**、64K 峰值显存仅 **`9.32 GiB`**（`9.16 / 4.26 / 3.81 / 3.81 GiB`），0 语法重试。
+>   - **128K 标准基准（`sash.bench --smoke`，`MAX_LEN=131072`）**：峰值显存仅 **`10.06 / 32.00 GiB`**，`Golden First-Token = PASS`（`cos=0.999052, top1=True, top5=1.00`）、`Zero-JIT = PASS`；动作引擎 E2E p50 **`372.0 ms`（1K）/ `361.6 ms`（32K）/ `438.7 ms`（120K）**；思考速率 **`10.68–13.07 ms/tok`（76–94 tok/s）**。
+> - **昇腾 910 快速启动**：`cd server && bash install_npu.sh && MODEL_PATH=/path/to/Lumine2 TP_SIZE=4 ./start_npu.sh`（支持 `TP_SIZE=1 / 2 / 4`）。完整 6 配置对比与 Windows《原神》联调见 **[server/docs/ASCEND910.zh-CN.md](server/docs/ASCEND910.zh-CN.md)**。
 
 ---
 
@@ -68,8 +70,9 @@
 | **本地单卡 RTX 5090 D v2 (24 GB)** | 156 ms | 4.79× | 14.1 GB | 单卡同时部署游戏和模型，一边玩一边推理：平均 **136 ms**/步，**99.6%** 的操作在 200 ms 内响应 |
 | **远端单卡 H100 (TP=1)** | 100 ms | 5.55× | 14.2 GB | 本地玩游戏、远端部署模型推理：单步 **77–100 ms**（另加约 7 ms 网络延迟），全程流畅实时 |
 | **远端双卡 H100 (TP=2)** | 73 ms | 7.59× | 9.0 GB / 卡 | 本地玩游戏、远端双卡并行推理：单步 **69–73 ms**，**100%** 的操作在 200 ms 内响应 |
-| **远端单卡昇腾 910 `d801` (W8A8, 32 GB)** | 410–525 ms | **2.39×** *(较初版 NPU)* | 16.9 GiB *(64K)* | 第一代 2019 昇腾（30 核、无原生 FP8）：离线 3 步 **375–410 ms**，万轮《原神》实机均耗 **525 ms**（约 1.8–2.5 Hz），思考 **1.48 s** |
-| **远端单卡昇腾 910 `d801` (全精度 FP16, 32 GB)** | 450–540 ms | **2.18×** *(较初版 NPU)* | 22.0 GiB *(64K)* | `start_npu.sh` 实玩默认（零量化损 `min_cos=0.999978`）：离线 **450 ms** / 实机均耗 **540 ms**（约 1.8 Hz），思考 **1.29–1.56 s** |
+| **远端四卡昇腾 910 `d801` (TP=4, 全精度 FP16)** | 275 ms NPU / 360 ms E2E | **2.72×** *(较初版 NPU)* | 9.3 GiB *(64K)* / 10.1 GiB *(128K)* | 第一代 2019 昇腾（C++ `TpEngine` PCIe P2P，零量化损 `cos=0.999991`）：纯 NPU **275 ms (3.6 Hz)** / HTTP **360 ms (~2.8 Hz)**，轻松跑满 **128K** 上下文 |
+| **远端双卡昇腾 910 `d801` (TP=2, 全精度 FP16)** | 300 ms NPU / 385 ms E2E | **2.55×** *(较初版 NPU)* | 13.2 GiB *(64K)* | 双卡直连 PCIe P2P + ViT TP=2：纯 NPU **300 ms** / HTTP **384.5 ms (~2.6 Hz)**，思考 **1.39 s** |
+| **远端单卡昇腾 910 `d801` (TP=1, W8A8 / FP16)** | 354–449 ms / 403–489 ms | **2.18× / 2.00×** *(较初版 NPU)* | 15.9 / 21.0 GiB *(64K)* | 单卡 C++ `TpEngine` + 22 核 Ascend C（约 2.0–2.5 Hz） |
 
 <a id="quick-start"></a>
 

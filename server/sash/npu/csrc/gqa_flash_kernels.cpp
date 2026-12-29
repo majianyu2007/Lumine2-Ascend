@@ -19,16 +19,14 @@ using namespace AscendC;
 
 namespace {
 
-constexpr uint32_t GQA_KV_H = 4;
 constexpr uint32_t GQA_G = 4;
-constexpr uint32_t GQA_Q_H = 16;
 constexpr uint32_t GQA_D = 256;
 constexpr uint32_t GQA_D_BLKS = 16;      // 256 / 16
 constexpr uint32_t GQA_DEC_BC = 64;
 constexpr uint32_t GQA_DEC_BC_BLKS = 4;  // 64 / 16
 constexpr uint32_t GQA_PRE_BC = 128;
 constexpr uint32_t GQA_PRE_BC_BLKS = 8;  // 128 / 16
-constexpr uint32_t GQA_MAX_SPLITS = 7;   // 4 * 7 = 28 <= 30 physical AI Cores (1 wave!)
+constexpr uint32_t GQA_MAX_SPLITS_CAP = 30; // fits allM/allL [32*16] UB; TP1=7, TP2=15, TP4=30
 
 // Copy [rows, 256] FP16 ND in UB -> [16(d1), dstRows, 16(d0)] FP16 NZ in L1 at row offset `dstRowOff`
 __aicore__ inline void CopyNd256UbToNzL1Strided(
@@ -72,12 +70,14 @@ extern "C" __global__ __aicore__ void gqa_decode_split_kernel(
     uint32_t kv_seq,
     uint32_t max_len,
     uint32_t num_splits,
+    uint32_t kv_h,
     float scale)
 {
+    const uint32_t q_h = kv_h * GQA_G;
     const uint32_t bid = GetBlockIdx();
     const uint32_t kvH = bid / num_splits;
     const uint32_t splitIdx = bid % num_splits;
-    if (kvH >= GQA_KV_H) {
+    if (kvH >= kv_h) {
         return;
     }
 
@@ -106,12 +106,12 @@ extern "C" __global__ __aicore__ void gqa_decode_split_kernel(
 
     GlobalTensor<half> qGm, kCacheGm, vCacheGm;
     GlobalTensor<float> partOGm, partMGm, partLGm;
-    qGm.SetGlobalBuffer((__gm__ half*)q_gm_addr, (uint64_t)T * GQA_Q_H * GQA_D);
-    kCacheGm.SetGlobalBuffer((__gm__ half*)k_cache_addr, (uint64_t)GQA_KV_H * max_len * GQA_D);
-    vCacheGm.SetGlobalBuffer((__gm__ half*)v_cache_addr, (uint64_t)GQA_KV_H * max_len * GQA_D);
-    partOGm.SetGlobalBuffer((__gm__ float*)part_o_addr, (uint64_t)GQA_KV_H * num_splits * 16 * GQA_D);
-    partMGm.SetGlobalBuffer((__gm__ float*)part_m_addr, (uint64_t)GQA_KV_H * num_splits * 16);
-    partLGm.SetGlobalBuffer((__gm__ float*)part_l_addr, (uint64_t)GQA_KV_H * num_splits * 16);
+    qGm.SetGlobalBuffer((__gm__ half*)q_gm_addr, (uint64_t)T * q_h * GQA_D);
+    kCacheGm.SetGlobalBuffer((__gm__ half*)k_cache_addr, (uint64_t)kv_h * max_len * GQA_D);
+    vCacheGm.SetGlobalBuffer((__gm__ half*)v_cache_addr, (uint64_t)kv_h * max_len * GQA_D);
+    partOGm.SetGlobalBuffer((__gm__ float*)part_o_addr, (uint64_t)kv_h * num_splits * 16 * GQA_D);
+    partMGm.SetGlobalBuffer((__gm__ float*)part_m_addr, (uint64_t)kv_h * num_splits * 16);
+    partLGm.SetGlobalBuffer((__gm__ float*)part_l_addr, (uint64_t)kv_h * num_splits * 16);
 
     LocalTensor<uint8_t> ub = ubBuf.Get<uint8_t>();
     LocalTensor<half>  kvStageK      = ub[0].ReinterpretCast<half>();        // 32768 B
@@ -180,7 +180,7 @@ extern "C" __global__ __aicore__ void gqa_decode_split_kernel(
     for (uint32_t t = 0; t < T; ++t) {
         for (uint32_t g = 0; g < GQA_G; ++g) {
             const uint32_t r = g * 4 + t;
-            const uint64_t qOff = ((uint64_t)t * GQA_Q_H + kvH * GQA_G + g) * GQA_D;
+            const uint64_t qOff = ((uint64_t)t * q_h + kvH * GQA_G + g) * GQA_D;
             DataCopy(qRawH[r * GQA_D], qGm[qOff], GQA_D);
         }
     }
@@ -469,12 +469,15 @@ extern "C" __global__ __aicore__ void gqa_decode_reduce_kernel(
     GM_ADDR part_o_addr,
     GM_ADDR part_m_addr,
     GM_ADDR part_l_addr,
+    GM_ADDR gate_gm_addr,
     GM_ADDR out_gm_addr,
     uint32_t T,
-    uint32_t num_splits)
+    uint32_t num_splits,
+    uint32_t kv_h)
 {
+    const uint32_t q_h = kv_h * GQA_G;
     const uint32_t kvH = GetBlockIdx();
-    if (kvH >= GQA_KV_H) {
+    if (kvH >= kv_h) {
         return;
     }
 
@@ -483,11 +486,14 @@ extern "C" __global__ __aicore__ void gqa_decode_reduce_kernel(
     pipe.InitBuffer(ubBuf, 64 * 1024);
 
     GlobalTensor<float> partOGm, partMGm, partLGm;
-    GlobalTensor<half> outGm;
-    partOGm.SetGlobalBuffer((__gm__ float*)part_o_addr, (uint64_t)GQA_KV_H * num_splits * 16 * GQA_D);
-    partMGm.SetGlobalBuffer((__gm__ float*)part_m_addr, (uint64_t)GQA_KV_H * num_splits * 16);
-    partLGm.SetGlobalBuffer((__gm__ float*)part_l_addr, (uint64_t)GQA_KV_H * num_splits * 16);
-    outGm.SetGlobalBuffer((__gm__ half*)out_gm_addr, (uint64_t)T * GQA_Q_H * GQA_D);
+    GlobalTensor<half> gateGm, outGm;
+    partOGm.SetGlobalBuffer((__gm__ float*)part_o_addr, (uint64_t)kv_h * num_splits * 16 * GQA_D);
+    partMGm.SetGlobalBuffer((__gm__ float*)part_m_addr, (uint64_t)kv_h * num_splits * 16);
+    partLGm.SetGlobalBuffer((__gm__ float*)part_l_addr, (uint64_t)kv_h * num_splits * 16);
+    if (gate_gm_addr != nullptr) {
+        gateGm.SetGlobalBuffer((__gm__ half*)gate_gm_addr, (uint64_t)T * q_h * GQA_D);
+    }
+    outGm.SetGlobalBuffer((__gm__ half*)out_gm_addr, (uint64_t)T * q_h * GQA_D);
 
     LocalTensor<uint8_t> ub = ubBuf.Get<uint8_t>();
     LocalTensor<float> accO     = ub[0].ReinterpretCast<float>();
@@ -554,6 +560,33 @@ extern "C" __global__ __aicore__ void gqa_decode_reduce_kernel(
         }
     }
     PipeBarrier<PIPE_V>();
+    if (gate_gm_addr != nullptr) {
+        Duplicate(outH, static_cast<half>(0.0f), 16 * GQA_D);
+        PipeBarrier<PIPE_ALL>();
+        for (uint32_t t = 0; t < T; ++t) {
+            for (uint32_t g = 0; g < GQA_G; ++g) {
+                const uint32_t r = g * 4 + t;
+                const uint64_t gOff = ((uint64_t)t * q_h + kvH * GQA_G + g) * GQA_D;
+                DataCopy(outH[r * GQA_D], gateGm[gOff], GQA_D);
+            }
+        }
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        Cast(curO, outH, RoundMode::CAST_NONE, 16 * GQA_D);
+        PipeBarrier<PIPE_V>();
+        Mins(curO, curO, 80.0f, 16 * GQA_D);
+        PipeBarrier<PIPE_V>();
+        Maxs(curO, curO, -80.0f, 16 * GQA_D);
+        PipeBarrier<PIPE_V>();
+        Muls(curO, curO, -1.0f, 16 * GQA_D);
+        PipeBarrier<PIPE_V>();
+        Exp(curO, curO, 16 * GQA_D);
+        PipeBarrier<PIPE_V>();
+        Adds(curO, curO, 1.0f, 16 * GQA_D);
+        PipeBarrier<PIPE_V>();
+        Div(accO, accO, curO, 16 * GQA_D);
+        PipeBarrier<PIPE_V>();
+    }
     Cast(outH, accO, RoundMode::CAST_NONE, 16 * GQA_D);
     SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
     WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
@@ -561,7 +594,7 @@ extern "C" __global__ __aicore__ void gqa_decode_reduce_kernel(
     for (uint32_t t = 0; t < T; ++t) {
         for (uint32_t g = 0; g < GQA_G; ++g) {
             const uint32_t r = g * 4 + t;
-            const uint64_t outOff = ((uint64_t)t * GQA_Q_H + kvH * GQA_G + g) * GQA_D;
+            const uint64_t outOff = ((uint64_t)t * q_h + kvH * GQA_G + g) * GQA_D;
             DataCopy(outGm[outOff], outH[r * GQA_D], GQA_D);
         }
     }
@@ -578,19 +611,22 @@ extern "C" __global__ __aicore__ void gqa_prefill_flash_kernel(
     GM_ADDR q_gm_addr,
     GM_ADDR k_cache_addr,
     GM_ADDR v_cache_addr,
+    GM_ADDR gate_gm_addr,
     GM_ADDR out_gm_addr,
     uint32_t T,
     uint32_t kv_start,
     uint32_t max_len,
+    uint32_t kv_h,
     float scale)
 {
     constexpr uint32_t BR_TOK = 32;
     constexpr uint32_t BR_MAX = GQA_G * BR_TOK; // 128
+    const uint32_t q_h = kv_h * GQA_G;
 
     const uint32_t coreIdx = GetBlockIdx();
     const uint32_t coreNum = GetBlockNum();
     const uint32_t numQBlks = (T + BR_TOK - 1) / BR_TOK;
-    const uint32_t totalTiles = GQA_KV_H * numQBlks;
+    const uint32_t totalTiles = kv_h * numQBlks;
 
     const uint32_t baseTiles = totalTiles / coreNum;
     const uint32_t remTiles = totalTiles % coreNum;
@@ -620,11 +656,14 @@ extern "C" __global__ __aicore__ void gqa_prefill_flash_kernel(
     // UB: 244 KB <= 256 KB
     pipe.InitBuffer(ubBuf, 244 * 1024);
 
-    GlobalTensor<half> qGm, kCacheGm, vCacheGm, outGm;
-    qGm.SetGlobalBuffer((__gm__ half*)q_gm_addr, (uint64_t)T * GQA_Q_H * GQA_D);
-    kCacheGm.SetGlobalBuffer((__gm__ half*)k_cache_addr, (uint64_t)GQA_KV_H * max_len * GQA_D);
-    vCacheGm.SetGlobalBuffer((__gm__ half*)v_cache_addr, (uint64_t)GQA_KV_H * max_len * GQA_D);
-    outGm.SetGlobalBuffer((__gm__ half*)out_gm_addr, (uint64_t)T * GQA_Q_H * GQA_D);
+    GlobalTensor<half> qGm, kCacheGm, vCacheGm, gateGm, outGm;
+    qGm.SetGlobalBuffer((__gm__ half*)q_gm_addr, (uint64_t)T * q_h * GQA_D);
+    kCacheGm.SetGlobalBuffer((__gm__ half*)k_cache_addr, (uint64_t)kv_h * max_len * GQA_D);
+    vCacheGm.SetGlobalBuffer((__gm__ half*)v_cache_addr, (uint64_t)kv_h * max_len * GQA_D);
+    if (gate_gm_addr != nullptr) {
+        gateGm.SetGlobalBuffer((__gm__ half*)gate_gm_addr, (uint64_t)T * q_h * GQA_D);
+    }
+    outGm.SetGlobalBuffer((__gm__ half*)out_gm_addr, (uint64_t)T * q_h * GQA_D);
 
     LocalTensor<half> a1All = a1Buf.Get<half>();
     constexpr uint32_t A1_QHALF_ELEMS = BR_MAX * (GQA_D / 2); // 16384 halfs (32 KB)
@@ -699,7 +738,7 @@ extern "C" __global__ __aicore__ void gqa_prefill_flash_kernel(
         const uint32_t sliceElems = brCur * 16;      // 1024 or 2048
 
         // 1. Load & pack Q into a1Q0 & a1Q1
-        const uint32_t qRowStride = GQA_Q_H * GQA_D;
+        const uint32_t qRowStride = q_h * GQA_D;
         for (uint32_t g = 0; g < GQA_G; ++g) {
             for (uint32_t sub = 0; sub < m1PerHead; ++sub) {
                 const uint32_t m1 = g * m1PerHead + sub;
@@ -1133,6 +1172,42 @@ extern "C" __global__ __aicore__ void gqa_prefill_flash_kernel(
             for (uint32_t d1 = 0; d1 < GQA_D_BLKS; ++d1) {
                 DataCopy(oF16Nd16[d1 * 16], oF16Slice[d1 * headElems], nz2nd);
             }
+            if (gate_gm_addr != nullptr) {
+                PipeBarrier<PIPE_ALL>();
+                LocalTensor<half>  gateH = ub[131072].ReinterpretCast<half>();  // <= 16384 B (validToks * 256)
+                LocalTensor<float> oF    = ub[163840].ReinterpretCast<float>(); // 16384 B (4096 floats)
+                LocalTensor<float> gF    = ub[180224].ReinterpretCast<float>(); // 16384 B (4096 floats)
+                DataCopyParams gIn;
+                gIn.blockCount = static_cast<uint16_t>(validToks);
+                gIn.blockLen = 16;
+                gIn.srcStride = static_cast<uint16_t>((qRowStride - GQA_D) / 16);
+                gIn.dstStride = 0;
+                DataCopy(gateH, gateGm[(uint64_t)qTokBase * qRowStride + (kvH * GQA_G + g) * GQA_D], gIn);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+
+                const uint32_t nElems = validToks * GQA_D;
+                for (uint32_t off = 0; off < nElems; off += 4096) {
+                    const uint32_t cnt = (nElems - off >= 4096) ? 4096 : (nElems - off);
+                    Cast(oF, oF16Nd16[off], RoundMode::CAST_NONE, cnt);
+                    Cast(gF, gateH[off], RoundMode::CAST_NONE, cnt);
+                    PipeBarrier<PIPE_V>();
+                    Mins(gF, gF, 80.0f, cnt);
+                    PipeBarrier<PIPE_V>();
+                    Maxs(gF, gF, -80.0f, cnt);
+                    PipeBarrier<PIPE_V>();
+                    Muls(gF, gF, -1.0f, cnt);
+                    PipeBarrier<PIPE_V>();
+                    Exp(gF, gF, cnt);
+                    PipeBarrier<PIPE_V>();
+                    Adds(gF, gF, 1.0f, cnt);
+                    PipeBarrier<PIPE_V>();
+                    Div(oF, oF, gF, cnt);
+                    PipeBarrier<PIPE_V>();
+                    Cast(oF16Nd16[off], oF, RoundMode::CAST_NONE, cnt);
+                    PipeBarrier<PIPE_V>();
+                }
+            }
             SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
             WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
 
@@ -1159,16 +1234,22 @@ extern "C" void gqa_flash_decode_fused_do(
     void* ws_part_o,
     void* ws_part_m,
     void* ws_part_l,
+    void* gate_gm,
     void* out_gm,
     uint32_t T,
     uint32_t kv_seq,
     uint32_t max_len,
+    uint32_t kv_h,
     float scale)
 {
+    const uint32_t cores = GetPhysicalCoreCount();
+    uint32_t maxSplits = cores / kv_h;
+    if (maxSplits > GQA_MAX_SPLITS_CAP) maxSplits = GQA_MAX_SPLITS_CAP;
+    if (maxSplits < 1) maxSplits = 1;
     const uint32_t kvEnd = kv_seq + T;
     const uint32_t totalKvBlks = (kvEnd + GQA_DEC_BC - 1) / GQA_DEC_BC;
-    const uint32_t numSplits = (totalKvBlks < GQA_MAX_SPLITS) ? totalKvBlks : GQA_MAX_SPLITS;
-    const uint32_t splitDim = GQA_KV_H * numSplits;
+    const uint32_t numSplits = (totalKvBlks < maxSplits) ? totalKvBlks : maxSplits;
+    const uint32_t splitDim = kv_h * numSplits;
 
     gqa_decode_split_kernel<<<splitDim, nullptr, stream>>>(
         static_cast<uint8_t*>(q_gm),
@@ -1177,14 +1258,15 @@ extern "C" void gqa_flash_decode_fused_do(
         static_cast<uint8_t*>(ws_part_o),
         static_cast<uint8_t*>(ws_part_m),
         static_cast<uint8_t*>(ws_part_l),
-        T, kv_seq, max_len, numSplits, scale);
+        T, kv_seq, max_len, numSplits, kv_h, scale);
 
-    gqa_decode_reduce_kernel<<<GQA_KV_H, nullptr, stream>>>(
+    gqa_decode_reduce_kernel<<<kv_h, nullptr, stream>>>(
         static_cast<uint8_t*>(ws_part_o),
         static_cast<uint8_t*>(ws_part_m),
         static_cast<uint8_t*>(ws_part_l),
+        static_cast<uint8_t*>(gate_gm),
         static_cast<uint8_t*>(out_gm),
-        T, numSplits);
+        T, numSplits, kv_h);
 }
 
 extern "C" void gqa_flash_prefill_fused_do(
@@ -1192,21 +1274,24 @@ extern "C" void gqa_flash_prefill_fused_do(
     void* q_gm,
     void* k_cache,
     void* v_cache,
+    void* gate_gm,
     void* out_gm,
     uint32_t T,
     uint32_t kv_start,
     uint32_t max_len,
+    uint32_t kv_h,
     float scale)
 {
     const uint32_t cores = GetPhysicalCoreCount();
     const uint32_t numQBlks = (T + 31) / 32;
-    const uint32_t totalTiles = GQA_KV_H * numQBlks;
+    const uint32_t totalTiles = kv_h * numQBlks;
     const uint32_t blockDim = (totalTiles < cores) ? totalTiles : cores;
 
     gqa_prefill_flash_kernel<<<blockDim, nullptr, stream>>>(
         static_cast<uint8_t*>(q_gm),
         static_cast<uint8_t*>(k_cache),
         static_cast<uint8_t*>(v_cache),
+        static_cast<uint8_t*>(gate_gm),
         static_cast<uint8_t*>(out_gm),
-        T, kv_start, max_len, scale);
+        T, kv_start, max_len, kv_h, scale);
 }

@@ -258,7 +258,7 @@ def _load_draft_shortlists(w: W, lm_cpu: torch.Tensor, device: str | torch.devic
             f"[NPU draft head] {label}: K={len(ids)} ({w_sub.numel() * 2 / 1e6:.1f} MB vs {lm_cpu.numel() * 2 / 1e6:.0f} MB)",
             flush=True,
         )
-        return idx_cpu.to(device), idx_cpu.tolist(), inv_cpu, w_nz, len(ids)
+        return idx_cpu.to(device), idx_cpu.tolist(), inv_cpu.numpy(), w_nz, len(ids)
 
     w.draft_ids, w.draft_ids_cpu, w.draft_to_local, w.draft_lm_nz, w.draft_k = _load_one(DRAFT_VOCAB_PATH, "action")
     (
@@ -285,18 +285,31 @@ def _open_safetensors_index(model_dir: Path) -> tuple[dict[str, Path], dict[Path
     return key_to_path, handles
 
 
+def _linear_to_cpp_args(w_obj) -> tuple[bool, bool, torch.Tensor, torch.Tensor | None, int, int]:
+    """Unpack a W8A8Weight, Fp16CubeWeight, or FP16 ND tensor into TpEngine C++ descriptor args."""
+    if isinstance(w_obj, ascendc_ops.W8A8Weight):
+        return True, False, w_obj.w_packed, w_obj.w_scale, int(w_obj.k), int(w_obj.pad_n)
+    if isinstance(w_obj, ascendc_ops.Fp16CubeWeight):
+        return False, True, w_obj.w_packed, None, int(w_obj.k), int(w_obj.pad_n)
+    return False, False, w_obj, None, int(w_obj.shape[0]), int(w_obj.shape[1])
+
+
 def load_weights(
     path: str | Path,
     tp_rank: int | None = None,
     tp_size: int | None = None,
     device: str | torch.device = DEVICE,
 ) -> W:
-    """Load Qwen3.5-9B / Lumine 2 checkpoint into Ascend 910 FRACTAL_NZ FP16."""
+    """Load Qwen3.5-9B / Lumine 2 checkpoint into Ascend 910 FRACTAL_NZ FP16 / W8A8 (TP=1, 2, or 4)."""
     model_dir = Path(path)
     tp_size = TP_SIZE if tp_size is None else int(tp_size)
     tp_rank = TP_RANK if tp_rank is None else int(tp_rank)
-    if tp_size != 1:
-        raise NotImplementedError("Multi-card TP on Ascend NPU is reserved via tp_rank/tp_size hooks; currently tp_size=1")
+    if tp_size not in (1, 2, 4):
+        raise ValueError(f"Ascend NPU TP supports tp_size in (1, 2, 4), got {tp_size}")
+    if tp_size > 1:
+        n_avail = torch.npu.device_count()
+        if n_avail < tp_size:
+            raise RuntimeError(f"Requested TP_SIZE={tp_size} but only {n_avail} Ascend NPUs are visible")
 
     key_to_path, handles = _open_safetensors_index(model_dir)
 
@@ -306,100 +319,190 @@ def load_weights(
     def has(key: str) -> bool:
         return key in key_to_path
 
-    def to_dev(key: str) -> torch.Tensor:
-        return get(key).to(DTYPE).to(device)
+    def to_dev(key: str, dev: str | torch.device = device) -> torch.Tensor:
+        return get(key).to(DTYPE).to(dev)
 
-    def to_p1(key: str) -> torch.Tensor:
-        return _p1_norm(get(key), device)
+    def to_p1(key: str, dev: str | torch.device = device) -> torch.Tensor:
+        return _p1_norm(get(key), dev)
 
-    def to_nz(key: str) -> torch.Tensor:
-        return ops.to_nz_weight(get(key), device)
+    def to_nz(key: str, dev: str | torch.device = device) -> torch.Tensor:
+        return ops.to_nz_weight(get(key), dev)
 
     w = W()
     w.model_path = str(model_dir)
     w.device = str(device)
     w.tp_rank = tp_rank
     w.tp_size = tp_size
+    w.tp_devices = [f"npu:{r}" for r in range(tp_size)] if tp_size > 1 else [str(device)]
+    w.local_q_heads = Q_HEADS // tp_size
+    w.local_kv_heads = KV_HEADS // tp_size
+    w.local_dn_k_heads = DN_KEY_HEADS // tp_size
+    w.local_dn_v_heads = DN_VAL_HEADS // tp_size
+    w.local_inter = INTER // tp_size
 
     use_w8a8 = ascendc_ops.w8a8_available()
-    # Keep mlp.down_proj in FP16 by default: avoids SwiGLU activation outlier clipping
-    # (min_cos=0.987 / mean_cos=0.994 vs FP16, at only +1.55 GiB HBM).
-    # When ASCEND_W8A8_SKIP_DOWN=0, zero-calibration SmoothQuant-lite diagonal scaling
-    # (ASCEND_W8A8_SMOOTH_DOWN=1) raises down_proj W8A8 min_cos from 0.708 -> 0.978 at zero runtime cost.
+    use_cpp_engine = (
+        os.environ.get("ASCEND_USE_CPP_ENGINE", "1").strip().lower() not in ("0", "false", "off", "no")
+        and ascendc_ops.get_tp_engine_cls() is not None
+    )
     skip_down_w8a8 = os.environ.get("ASCEND_W8A8_SKIP_DOWN", "1").strip().lower() not in ("0", "false", "off", "no")
     smooth_down_w8a8 = os.environ.get("ASCEND_W8A8_SMOOTH_DOWN", "1").strip().lower() not in ("0", "false", "off", "no")
 
-    def to_llm_w(t: torch.Tensor, *, allow_w8a8: bool = True):
+    def to_llm_w(t: torch.Tensor, dev: str | torch.device = device, *, allow_w8a8: bool = True):
         if allow_w8a8 and use_w8a8 and ascendc_ops.can_quantize_w8a8(t):
-            return ascendc_ops.pack_w8a8_weight(t, device)
-        return ops.to_nz_weight(t, device)
+            return ascendc_ops.pack_w8a8_weight(t, dev)
+        if use_cpp_engine and ascendc_ops.can_pack_fp16_cube(t):
+            return ascendc_ops.pack_fp16_cube_weight(t, dev)
+        return ops.to_nz_weight(t, dev, use_nz=not use_cpp_engine)
 
-    def to_llm(name: str, *, allow_w8a8: bool = True):
-        return to_llm_w(get(name), allow_w8a8=allow_w8a8)
+    def to_llm(name: str, dev: str | torch.device = device, *, allow_w8a8: bool = True):
+        return to_llm_w(get(name), dev, allow_w8a8=allow_w8a8)
 
     print(
-        f"[NPU load] Loading weights from {model_dir} -> {device} "
-        f"(FP16 FRACTAL_NZ={ops.USE_FRACTAL_NZ}, W8A8={use_w8a8}) ...",
+        f"[NPU load] Loading weights from {model_dir} -> {w.tp_devices} "
+        f"(TP={tp_size}, FP16 FRACTAL_NZ={ops.USE_FRACTAL_NZ}, W8A8={use_w8a8}) ...",
         flush=True,
     )
-    w.embed = to_dev("model.language_model.embed_tokens.weight")
-    w.norm = to_p1("model.language_model.norm.weight")
+    w.embed = to_dev("model.language_model.embed_tokens.weight", w.tp_devices[0])
+    final_norm_cpu = get("model.language_model.norm.weight")
+    w.norms_tp = [_p1_norm(final_norm_cpu, d) for d in w.tp_devices]
+    w.norm = w.norms_tp[0]
+    del final_norm_cpu
 
     lm_key = "lm_head.weight" if has("lm_head.weight") else "model.language_model.embed_tokens.weight"
     lm_cpu = get(lm_key)
-    w.lm_nz = ops.to_nz_weight(lm_cpu, device)
-    _load_draft_shortlists(w, lm_cpu, device)
+    w.lm_nz = ops.to_nz_weight(lm_cpu, w.tp_devices[0])
+    _load_draft_shortlists(w, lm_cpu, w.tp_devices[0])
     w._lm_cpu_temp = lm_cpu
 
-    w.layers = []
+    local_inter = w.local_inter
+    local_q = w.local_q_heads
+    local_kv = w.local_kv_heads
+    local_dk = w.local_dn_k_heads
+    local_dv = w.local_dn_v_heads
+    ib_pad = ((local_dv + 15) // 16) * 16  # 32 for TP1, 16 for TP2, 16 for TP4 (32B aligned!)
+
+    w.layers_tp: list[list[W]] = [[] for _ in range(tp_size)]
     for i in range(N_LAYERS):
         lp = f"model.language_model.layers.{i}."
-        lw = W()
-        lw.norm1 = to_p1(lp + "input_layernorm.weight")
-        lw.norm2 = to_p1(lp + "post_attention_layernorm.weight")
+        n1_cpu = get(lp + "input_layernorm.weight")
+        n2_cpu = get(lp + "post_attention_layernorm.weight")
 
         gate_w = get(lp + "mlp.gate_proj.weight")
         up_w = get(lp + "mlp.up_proj.weight")
         down_w = get(lp + "mlp.down_proj.weight")
         if use_w8a8 and (not skip_down_w8a8) and smooth_down_w8a8:
-            # Exact algebraic identity: down(SiLU(gate) * up) = (down * diag(s))(SiLU(gate) * (diag(1/s) * up))
             u_f = up_w.float()
             d_f = down_w.float()
             s = (u_f.abs().amax(dim=1).clamp(min=1e-5).pow(0.5) / d_f.abs().amax(dim=0).clamp(min=1e-5).pow(0.5)).clamp(0.1, 10.0)
             up_w = u_f / s[:, None]
             down_w = d_f * s[None, :]
             del u_f, d_f, s
-        lw.gateup_nz = to_llm_w(torch.cat([gate_w, up_w], dim=0))
-        lw.down_nz = to_llm_w(down_w, allow_w8a8=not skip_down_w8a8)
-        del gate_w, up_w, down_w
 
         if i in ATTN_LAYERS:
             ap = lp + "self_attn."
             qw = get(ap + "q_proj.weight")
             kw = get(ap + "k_proj.weight")
             vw = get(ap + "v_proj.weight")
-            lw.qkv_nz = to_llm_w(torch.cat([qw, kw, vw], dim=0))
-            del qw, kw, vw
-            lw.o_nz = to_llm(ap + "o_proj.weight")
-            lw.qn = to_p1(ap + "q_norm.weight")
-            lw.kn = to_p1(ap + "k_norm.weight")
+            ow = get(ap + "o_proj.weight")
+            qn_cpu = get(ap + "q_norm.weight")
+            kn_cpu = get(ap + "k_norm.weight")
+            for r in range(tp_size):
+                dev = w.tp_devices[r]
+                with torch.npu.device(dev):
+                    lw = W()
+                    lw.norm1 = _p1_norm(n1_cpu, dev)
+                    lw.norm2 = _p1_norm(n2_cpu, dev)
+                    g_r = gate_w[r * local_inter : (r + 1) * local_inter]
+                    u_r = up_w[r * local_inter : (r + 1) * local_inter]
+                    d_r = down_w[:, r * local_inter : (r + 1) * local_inter].contiguous()
+                    lw.gateup_nz = to_llm_w(torch.cat([g_r, u_r], dim=0), dev)
+                    lw.down_nz = to_llm_w(d_r, dev, allow_w8a8=not skip_down_w8a8)
+
+                    qw_r = qw[r * local_q * 2 * HEAD_DIM : (r + 1) * local_q * 2 * HEAD_DIM]
+                    kw_r = kw[r * local_kv * HEAD_DIM : (r + 1) * local_kv * HEAD_DIM]
+                    vw_r = vw[r * local_kv * HEAD_DIM : (r + 1) * local_kv * HEAD_DIM]
+                    ow_r = ow[:, r * local_q * HEAD_DIM : (r + 1) * local_q * HEAD_DIM].contiguous()
+                    lw.qkv_nz = to_llm_w(torch.cat([qw_r, kw_r, vw_r], dim=0), dev)
+                    lw.o_nz = to_llm_w(ow_r, dev)
+                    lw.qn = _p1_norm(qn_cpu, dev)
+                    lw.kn = _p1_norm(kn_cpu, dev)
+                    w.layers_tp[r].append(lw)
+            del qw, kw, vw, ow, qn_cpu, kn_cpu
         else:
             dp = lp + "linear_attn."
-            cw = get(dp + "conv1d.weight").squeeze(1).to(DTYPE).to(device).contiguous()
-            lw.conv_w = cw
-            lw.conv_w_taps = tuple(cw[:, tap].contiguous().view(1, 1, -1) for tap in range(4))
-            lw.A_log = get(dp + "A_log").to(DTYPE).to(device).contiguous()
-            lw.dt = get(dp + "dt_bias").to(DTYPE).to(device).contiguous()
-            lw.normw = to_dev(dp + "norm.weight")
-            qkv_w = get(dp + "in_proj_qkv.weight")
-            z_w = get(dp + "in_proj_z.weight")
-            b_w = get(dp + "in_proj_b.weight")
-            a_w = get(dp + "in_proj_a.weight")
-            lw.in_split = (int(qkv_w.shape[0]), int(z_w.shape[0]), int(b_w.shape[0]))
-            lw.in_nz = to_llm_w(torch.cat([qkv_w, z_w, b_w, a_w], dim=0))
-            del qkv_w, z_w, b_w, a_w
-            lw.out_nz = to_llm(dp + "out_proj.weight")
-        w.layers.append(lw)
+            cw_full = get(dp + "conv1d.weight").squeeze(1)
+            alog_full = get(dp + "A_log")
+            dt_full = get(dp + "dt_bias")
+            normw_cpu = get(dp + "norm.weight")
+            qkv_full = get(dp + "in_proj_qkv.weight")
+            z_full = get(dp + "in_proj_z.weight")
+            b_full = get(dp + "in_proj_b.weight")
+            a_full = get(dp + "in_proj_a.weight")
+            out_full = get(dp + "out_proj.weight")
+
+            full_qk = DN_KEY_HEADS * DN_DIM
+            full_v = DN_VAL_HEADS * DN_DIM
+            q_part, k_part, v_part = qkv_full.split([full_qk, full_qk, full_v], dim=0)
+            cq_part, ck_part, cv_part = cw_full.split([full_qk, full_qk, full_v], dim=0)
+
+            for r in range(tp_size):
+                dev = w.tp_devices[r]
+                with torch.npu.device(dev):
+                    lw = W()
+                    lw.norm1 = _p1_norm(n1_cpu, dev)
+                    lw.norm2 = _p1_norm(n2_cpu, dev)
+                    g_r = gate_w[r * local_inter : (r + 1) * local_inter]
+                    u_r = up_w[r * local_inter : (r + 1) * local_inter]
+                    d_r = down_w[:, r * local_inter : (r + 1) * local_inter].contiguous()
+                    lw.gateup_nz = to_llm_w(torch.cat([g_r, u_r], dim=0), dev)
+                    lw.down_nz = to_llm_w(d_r, dev, allow_w8a8=not skip_down_w8a8)
+
+                    qr = q_part[r * local_dk * DN_DIM : (r + 1) * local_dk * DN_DIM]
+                    kr = k_part[r * local_dk * DN_DIM : (r + 1) * local_dk * DN_DIM]
+                    vr = v_part[r * local_dv * DN_DIM : (r + 1) * local_dv * DN_DIM]
+                    qkv_r = torch.cat([qr, kr, vr], dim=0)
+
+                    cqr = cq_part[r * local_dk * DN_DIM : (r + 1) * local_dk * DN_DIM]
+                    ckr = ck_part[r * local_dk * DN_DIM : (r + 1) * local_dk * DN_DIM]
+                    cvr = cv_part[r * local_dv * DN_DIM : (r + 1) * local_dv * DN_DIM]
+                    cw_cpu = torch.cat([cqr, ckr, cvr], dim=0).to(DTYPE).contiguous()
+                    lw.conv_w = cw_cpu.to(dev)
+                    lw.conv_w_taps = tuple(cw_cpu[:, tap].contiguous().view(1, 1, -1).to(dev) for tap in range(4))
+
+                    alog_r = alog_full[r * local_dv : (r + 1) * local_dv]
+                    dt_r = dt_full[r * local_dv : (r + 1) * local_dv]
+                    if ib_pad > local_dv:
+                        alog_r = F.pad(alog_r, (0, ib_pad - local_dv))
+                        dt_r = F.pad(dt_r, (0, ib_pad - local_dv))
+                    lw.A_log = alog_r.to(DTYPE).contiguous().to(dev)
+                    lw.dt = dt_r.to(DTYPE).contiguous().to(dev)
+                    lw.normw = normw_cpu.to(DTYPE).contiguous().to(dev)
+
+                    z_r = z_full[r * local_dv * DN_DIM : (r + 1) * local_dv * DN_DIM]
+                    b_r = b_full[r * local_dv : (r + 1) * local_dv]
+                    a_r = a_full[r * local_dv : (r + 1) * local_dv]
+                    if ib_pad > local_dv:
+                        zpad = torch.zeros((ib_pad - local_dv, b_r.shape[1]), dtype=b_r.dtype)
+                        b_r = torch.cat([b_r, zpad], dim=0)
+                        a_r = torch.cat([a_r, zpad], dim=0)
+
+                    in_cat = torch.cat([qkv_r, z_r, b_r, a_r], dim=0)
+                    if use_w8a8 or use_cpp_engine:
+                        pad128 = ((in_cat.shape[0] + 127) // 128) * 128 - in_cat.shape[0]
+                        if pad128 > 0:
+                            in_cat = torch.cat([in_cat, torch.zeros((pad128, in_cat.shape[1]), dtype=in_cat.dtype)], dim=0)
+                    lw.in_split = (int(qkv_r.shape[0]), int(z_r.shape[0]), int(ib_pad), int(in_cat.shape[0]))
+                    lw.in_nz = to_llm_w(in_cat, dev)
+
+                    out_r = out_full[:, r * local_dv * DN_DIM : (r + 1) * local_dv * DN_DIM].contiguous()
+                    lw.out_nz = to_llm_w(out_r, dev)
+                    w.layers_tp[r].append(lw)
+            del cw_full, alog_full, dt_full, normw_cpu, qkv_full, z_full, b_full, a_full, out_full
+            del q_part, k_part, v_part, cq_part, ck_part, cv_part
+        del n1_cpu, n2_cpu, gate_w, up_w, down_w
+
+    w.layers = w.layers_tp[0]
 
     mp = "mtp."
     if has(mp + "fc.weight"):
@@ -445,52 +548,143 @@ def load_weights(
         vit_hd = w.vit.hidden // w.vit.heads
         use_vit_fa = ascendc_ops.is_available() and (vit_hd == 72)
         w.vit.use_vit_fa = use_vit_fa
+        vit_tp_cls = ascendc_ops.get_vit_tp_engine_cls() if (use_cpp_engine and use_vit_fa) else None
+        vit_tp = 2 if (vit_tp_cls is not None and tp_size >= 2 and (w.vit.heads % 2 == 0)) else 1
+        w.vit.vit_tp = vit_tp
+        w.vit.blocks_tp = [[] for _ in range(vit_tp)]
+        w.vit.vit_engine = None
+
+        mp2 = vp + "merger."
+        mn_w_cpu = get(mp2 + "norm.weight").float()
+        mn_b_cpu = get(mp2 + "norm.bias").float()
+        w.vit.mn_w_tp = [mn_w_cpu.to(w.tp_devices[r]) for r in range(vit_tp)]
+        w.vit.mn_b_tp = [mn_b_cpu.to(w.tp_devices[r]) for r in range(vit_tp)]
+        w.vit.mn_w = w.vit.mn_w_tp[0]
+        w.vit.mn_b = w.vit.mn_b_tp[0]
+        del mn_w_cpu, mn_b_cpu
+
+        local_vit_h = w.vit.heads // vit_tp
+        local_fc1_n = 0
+
         for i in range(w.vit.depth):
             bp = vp + f"blocks.{i}."
-            vb = W()
-            vb.n1w = get(bp + "norm1.weight").float().to(device)
-            vb.n1b = get(bp + "norm1.bias").float().to(device)
-            vb.n2w = get(bp + "norm2.weight").float().to(device)
-            vb.n2b = get(bp + "norm2.bias").float().to(device)
+            n1w_c = get(bp + "norm1.weight").float()
+            n1b_c = get(bp + "norm1.bias").float()
+            n2w_c = get(bp + "norm2.weight").float()
+            n2b_c = get(bp + "norm2.bias").float()
+            pb_c = get(bp + "attn.proj.bias")
+            fc1w_c = get(bp + "mlp.linear_fc1.weight")
+            fc1b_c = get(bp + "mlp.linear_fc1.bias")
+            fc2w_c = get(bp + "mlp.linear_fc2.weight")
+            fc2b_c = get(bp + "mlp.linear_fc2.bias")
+
             if use_vit_fa:
-                # Zero-pad Q/K to [x0(36), 0(12), x1(36), 0(12)] (D_qk=96) and V to [v(72), 0(8)] (D_v=80)
-                # at load time so fused Ascend C ViT RoPE + FlashAttention-2 is 100% 32B-aligned and exact.
                 H_v = w.vit.heads
                 qw_raw = get(bp + "attn.qkv.weight").view(3, H_v, 72, w.vit.hidden)
                 qb_raw = get(bp + "attn.qkv.bias").view(3, H_v, 72)
-                z12_w = torch.zeros((H_v, 12, w.vit.hidden), dtype=qw_raw.dtype)
-                z8_w = torch.zeros((H_v, 8, w.vit.hidden), dtype=qw_raw.dtype)
-                q_w = torch.cat([qw_raw[0, :, :36], z12_w, qw_raw[0, :, 36:], z12_w], dim=1).reshape(H_v * 96, w.vit.hidden)
-                k_w = torch.cat([qw_raw[1, :, :36], z12_w, qw_raw[1, :, 36:], z12_w], dim=1).reshape(H_v * 96, w.vit.hidden)
-                v_w = torch.cat([qw_raw[2], z8_w], dim=1).reshape(H_v * 80, w.vit.hidden)
-                vb.qkv_nz = ops.to_nz_weight(torch.cat([q_w, k_w, v_w], dim=0), device)
-                del qw_raw, z12_w, z8_w, q_w, k_w, v_w
-
-                z12_b = torch.zeros((H_v, 12), dtype=qb_raw.dtype)
-                z8_b = torch.zeros((H_v, 8), dtype=qb_raw.dtype)
-                q_b = torch.cat([qb_raw[0, :, :36], z12_b, qb_raw[0, :, 36:], z12_b], dim=1).reshape(H_v * 96)
-                k_b = torch.cat([qb_raw[1, :, :36], z12_b, qb_raw[1, :, 36:], z12_b], dim=1).reshape(H_v * 96)
-                v_b = torch.cat([qb_raw[2], z8_b], dim=1).reshape(H_v * 80)
-                vb.qkv_b = torch.cat([q_b, k_b, v_b], dim=0).to(DTYPE).to(device)
-                del qb_raw, z12_b, z8_b, q_b, k_b, v_b
-
                 pw_raw = get(bp + "attn.proj.weight").view(w.vit.hidden, H_v, 72)
-                pw_pad = torch.cat([pw_raw, torch.zeros((w.vit.hidden, H_v, 8), dtype=pw_raw.dtype)], dim=2).reshape(w.vit.hidden, H_v * 80)
-                vb.proj_nz = ops.to_nz_weight(pw_pad, device)
-                del pw_raw, pw_pad
+
+                if vit_tp_cls is not None:
+                    # Pad local fc1 rows to multiple of 128 (2152 -> 2176 for TP=2, 4304 -> 4352 for TP=1)
+                    # so ALL 4 ViT projections (qkv, proj, fc1, fc2) use native Ascend C FP16 Cube GEMM!
+                    fc1_full = int(fc1w_c.shape[0])
+                    fc1_per = fc1_full // vit_tp
+                    fc1_pad = ((fc1_per + 127) // 128) * 128
+                    local_fc1_n = fc1_pad
+                    z12_w = torch.zeros((local_vit_h, 12, w.vit.hidden), dtype=qw_raw.dtype)
+                    z8_w = torch.zeros((local_vit_h, 8, w.vit.hidden), dtype=qw_raw.dtype)
+                    z12_b = torch.zeros((local_vit_h, 12), dtype=qb_raw.dtype)
+                    z8_b = torch.zeros((local_vit_h, 8), dtype=qb_raw.dtype)
+                    for r in range(vit_tp):
+                        dev_r = w.tp_devices[r]
+                        with torch.npu.device(dev_r):
+                            h0, h1 = r * local_vit_h, (r + 1) * local_vit_h
+                            vb = W()
+                            vb.n1w = n1w_c.to(dev_r)
+                            vb.n1b = n1b_c.to(dev_r)
+                            vb.n2w = n2w_c.to(dev_r)
+                            vb.n2b = n2b_c.to(dev_r)
+
+                            q_w = torch.cat([qw_raw[0, h0:h1, :36], z12_w, qw_raw[0, h0:h1, 36:], z12_w], dim=1).reshape(local_vit_h * 96, w.vit.hidden)
+                            k_w = torch.cat([qw_raw[1, h0:h1, :36], z12_w, qw_raw[1, h0:h1, 36:], z12_w], dim=1).reshape(local_vit_h * 96, w.vit.hidden)
+                            v_w = torch.cat([qw_raw[2, h0:h1], z8_w], dim=1).reshape(local_vit_h * 80, w.vit.hidden)
+                            vb.qkv_nz = ascendc_ops.pack_fp16_cube_weight(torch.cat([q_w, k_w, v_w], dim=0), dev_r)
+
+                            q_b = torch.cat([qb_raw[0, h0:h1, :36], z12_b, qb_raw[0, h0:h1, 36:], z12_b], dim=1).reshape(local_vit_h * 96)
+                            k_b = torch.cat([qb_raw[1, h0:h1, :36], z12_b, qb_raw[1, h0:h1, 36:], z12_b], dim=1).reshape(local_vit_h * 96)
+                            v_b = torch.cat([qb_raw[2, h0:h1], z8_b], dim=1).reshape(local_vit_h * 80)
+                            vb.qkv_b = torch.cat([q_b, k_b, v_b], dim=0).to(DTYPE).contiguous().to(dev_r)
+
+                            pw_r = pw_raw[:, h0:h1, :]
+                            pw_pad = torch.cat([pw_r, torch.zeros((w.vit.hidden, local_vit_h, 8), dtype=pw_r.dtype)], dim=2).reshape(w.vit.hidden, local_vit_h * 80)
+                            vb.proj_nz = ascendc_ops.pack_fp16_cube_weight(pw_pad, dev_r)
+                            vb.proj_b = pb_c.to(DTYPE).contiguous().to(dev_r)
+
+                            f0, f1 = r * fc1_per, (r + 1) * fc1_per
+                            fc1w_r = fc1w_c[f0:f1]
+                            fc1b_r = fc1b_c[f0:f1]
+                            fc2w_r = fc2w_c[:, f0:f1]
+                            if fc1_pad > fc1_per:
+                                pad_n = fc1_pad - fc1_per
+                                fc1w_r = torch.cat([fc1w_r, torch.zeros((pad_n, fc1w_r.shape[1]), dtype=fc1w_r.dtype)], dim=0)
+                                fc1b_r = torch.cat([fc1b_r, torch.zeros((pad_n,), dtype=fc1b_r.dtype)], dim=0)
+                                fc2w_r = torch.cat([fc2w_r, torch.zeros((fc2w_r.shape[0], pad_n), dtype=fc2w_r.dtype)], dim=1)
+                            vb.fc1_nz = ascendc_ops.pack_fp16_cube_weight(fc1w_r, dev_r)
+                            vb.fc1_b = fc1b_r.to(DTYPE).contiguous().to(dev_r)
+                            vb.fc2_nz = ascendc_ops.pack_fp16_cube_weight(fc2w_r.contiguous(), dev_r)
+                            vb.fc2_b = fc2b_c.to(DTYPE).contiguous().to(dev_r)
+                            w.vit.blocks_tp[r].append(vb)
+                    del qw_raw, qb_raw, pw_raw, z12_w, z8_w, z12_b, z8_b
+                else:
+                    vb = W()
+                    vb.n1w = n1w_c.to(device)
+                    vb.n1b = n1b_c.to(device)
+                    vb.n2w = n2w_c.to(device)
+                    vb.n2b = n2b_c.to(device)
+                    z12_w = torch.zeros((H_v, 12, w.vit.hidden), dtype=qw_raw.dtype)
+                    z8_w = torch.zeros((H_v, 8, w.vit.hidden), dtype=qw_raw.dtype)
+                    q_w = torch.cat([qw_raw[0, :, :36], z12_w, qw_raw[0, :, 36:], z12_w], dim=1).reshape(H_v * 96, w.vit.hidden)
+                    k_w = torch.cat([qw_raw[1, :, :36], z12_w, qw_raw[1, :, 36:], z12_w], dim=1).reshape(H_v * 96, w.vit.hidden)
+                    v_w = torch.cat([qw_raw[2], z8_w], dim=1).reshape(H_v * 80, w.vit.hidden)
+                    vb.qkv_nz = ops.to_nz_weight(torch.cat([q_w, k_w, v_w], dim=0), device)
+                    z12_b = torch.zeros((H_v, 12), dtype=qb_raw.dtype)
+                    z8_b = torch.zeros((H_v, 8), dtype=qb_raw.dtype)
+                    q_b = torch.cat([qb_raw[0, :, :36], z12_b, qb_raw[0, :, 36:], z12_b], dim=1).reshape(H_v * 96)
+                    k_b = torch.cat([qb_raw[1, :, :36], z12_b, qb_raw[1, :, 36:], z12_b], dim=1).reshape(H_v * 96)
+                    v_b = torch.cat([qb_raw[2], z8_b], dim=1).reshape(H_v * 80)
+                    vb.qkv_b = torch.cat([q_b, k_b, v_b], dim=0).to(DTYPE).to(device)
+                    pw_pad = torch.cat([pw_raw, torch.zeros((w.vit.hidden, H_v, 8), dtype=pw_raw.dtype)], dim=2).reshape(w.vit.hidden, H_v * 80)
+                    vb.proj_nz = ops.to_nz_weight(pw_pad, device)
+                    vb.proj_b = pb_c.to(DTYPE).to(device)
+                    vb.fc1_nz = ops.to_nz_weight(fc1w_c, device)
+                    vb.fc1_b = fc1b_c.to(DTYPE).to(device)
+                    vb.fc2_nz = ops.to_nz_weight(fc2w_c, device)
+                    vb.fc2_b = fc2b_c.to(DTYPE).to(device)
+                    w.vit.blocks_tp[0].append(vb)
+                    del qw_raw, qb_raw, pw_raw, z12_w, z8_w, z12_b, z8_b
             else:
+                vb = W()
+                vb.n1w = n1w_c.to(device)
+                vb.n1b = n1b_c.to(device)
+                vb.n2w = n2w_c.to(device)
+                vb.n2b = n2b_c.to(device)
                 vb.qkv_nz = to_nz(bp + "attn.qkv.weight")
                 vb.qkv_b = to_dev(bp + "attn.qkv.bias")
                 vb.proj_nz = to_nz(bp + "attn.proj.weight")
-            vb.proj_b = to_dev(bp + "attn.proj.bias")
-            vb.fc1_nz = to_nz(bp + "mlp.linear_fc1.weight")
-            vb.fc1_b = to_dev(bp + "mlp.linear_fc1.bias")
-            vb.fc2_nz = to_nz(bp + "mlp.linear_fc2.weight")
-            vb.fc2_b = to_dev(bp + "mlp.linear_fc2.bias")
-            w.vit.blocks.append(vb)
-        mp2 = vp + "merger."
-        w.vit.mn_w = get(mp2 + "norm.weight").float().to(device)
-        w.vit.mn_b = get(mp2 + "norm.bias").float().to(device)
+                vb.proj_b = pb_c.to(DTYPE).to(device)
+                vb.fc1_nz = ops.to_nz_weight(fc1w_c, device)
+                vb.fc1_b = fc1b_c.to(DTYPE).to(device)
+                vb.fc2_nz = ops.to_nz_weight(fc2w_c, device)
+                vb.fc2_b = fc2b_c.to(DTYPE).to(device)
+                w.vit.blocks_tp[0].append(vb)
+            del n1w_c, n1b_c, n2w_c, n2b_c, pb_c, fc1w_c, fc1b_c, fc2w_c, fc2b_c
+
+        w.vit.blocks = w.vit.blocks_tp[0]
+        w.vit._vit_tp_cls = vit_tp_cls
+        w.vit._local_vit_h = local_vit_h
+        w.vit._local_fc1_n = local_fc1_n
+        w.vit._vit_hd = vit_hd
+
         w.vit.mfc1_nz = to_nz(mp2 + "linear_fc1.weight")
         w.vit.mfc1_b = to_dev(mp2 + "linear_fc1.bias")
         w.vit.mfc2_nz = to_nz(mp2 + "linear_fc2.weight")
@@ -500,8 +694,10 @@ def load_weights(
 
     handles.clear()
     gc.collect()
-    mem_gb = torch.npu.memory_allocated(device) / (1024 ** 3)
-    print(f"[NPU load] Complete! NPU memory allocated: {mem_gb:.2f} GiB", flush=True)
+    mem_str = ", ".join(
+        f"{d}={torch.npu.memory_allocated(d) / (1024 ** 3):.2f} GiB" for d in w.tp_devices
+    )
+    print(f"[NPU load] Complete! NPU memory allocated: {mem_str}", flush=True)
     return w
 
 
@@ -635,10 +831,38 @@ def vit_forward(pixel_values: torch.Tensor, grid_thw: torch.Tensor, vit_w: W) ->
                 cos48 = cos48.repeat(T, 1)
                 sin48 = sin48.repeat(T, 1)
 
-        for vb in vit_w.blocks:
-            xi = _vit_block(xi, vb, cos, sin, vit_w, cos48=cos48, sin48=sin48)
+        veng = getattr(vit_w, "vit_engine", None)
+        if veng is None and getattr(vit_w, "_vit_tp_cls", None) is not None:
+            # Lazy-init VitTpEngine (after all torch_npu multi-device allocations have finished!)
+            vcls = vit_w._vit_tp_cls
+            veng = vcls(
+                vit_w.vit_tp, vit_w.depth, vit_w.hidden,
+                vit_w._local_vit_h, vit_w._local_fc1_n, float(vit_w._vit_hd ** -0.5),
+            )
+            for r in range(vit_w.vit_tp):
+                veng.set_merger_norm(r, vit_w.mn_w_tp[r], vit_w.mn_b_tp[r])
+                for i in range(vit_w.depth):
+                    vb = vit_w.blocks_tp[r][i]
+                    veng.set_block(
+                        r, i, vb.n1w, vb.n1b, vb.n2w, vb.n2b,
+                        True, vb.qkv_nz.w_packed, int(vb.qkv_nz.k), int(vb.qkv_nz.pad_n), vb.qkv_b,
+                        True, vb.proj_nz.w_packed, int(vb.proj_nz.k), int(vb.proj_nz.pad_n), vb.proj_b,
+                        True, vb.fc1_nz.w_packed, int(vb.fc1_nz.k), int(vb.fc1_nz.pad_n), vb.fc1_b,
+                        True, vb.fc2_nz.w_packed, int(vb.fc2_nz.k), int(vb.fc2_nz.pad_n), vb.fc2_b,
+                    )
+            vit_w.vit_engine = veng
+            import atexit
+            atexit.register(veng.shutdown)
+        if veng is not None and cos48 is not None and sin48 is not None:
+            xi_c = xi.contiguous()
+            out_normed = torch.empty_like(xi_c)
+            veng.forward(xi_c, cos48.contiguous(), sin48.contiguous(), out_normed, n)
+            xi = out_normed
+        else:
+            for vb in vit_w.blocks:
+                xi = _vit_block(xi, vb, cos, sin, vit_w, cos48=cos48, sin48=sin48)
+            xi = ascendc_ops.vit_fp32_layernorm(xi, vit_w.mn_w, vit_w.mn_b, eps=1e-6)
 
-        xi = ascendc_ops.vit_fp32_layernorm(xi, vit_w.mn_w, vit_w.mn_b, eps=1e-6)
         xi = xi.view(T * (H // M) * (W_grid // M), M * M * vit_w.hidden)
         xi = ascendc_ops.vit_gelu_tanh(ops.nz_linear(xi, vit_w.mfc1_nz, vit_w.mfc1_b))
         xi = ops.nz_linear(xi, vit_w.mfc2_nz, vit_w.mfc2_b)
@@ -713,32 +937,116 @@ class AscendExecutor:
             gc.collect()
         self.mtp_action_grammar = bool(config.get_bool("MTP_ACTION_GRAMMAR") and self.action_grammar is not None)
 
-        self.kc: dict[int, torch.Tensor] = {}
-        self.vc: dict[int, torch.Tensor] = {}
-        for i in ATTN_LAYERS:
-            self.kc[i] = torch.zeros((1, LOCAL_KV_HEADS, self.max_len, HEAD_DIM), dtype=DTYPE, device=self.device)
-            self.vc[i] = torch.zeros((1, LOCAL_KV_HEADS, self.max_len, HEAD_DIM), dtype=DTYPE, device=self.device)
+        self.tp_devices = list(getattr(w, "tp_devices", [str(self.device)]))
+        self.local_q_heads = int(getattr(w, "local_q_heads", Q_HEADS // self.tp_size))
+        self.local_kv_heads = int(getattr(w, "local_kv_heads", KV_HEADS // self.tp_size))
+        self.local_dn_k_heads = int(getattr(w, "local_dn_k_heads", DN_KEY_HEADS // self.tp_size))
+        self.local_dn_v_heads = int(getattr(w, "local_dn_v_heads", DN_VAL_HEADS // self.tp_size))
+        self.local_inter = int(getattr(w, "local_inter", INTER // self.tp_size))
 
-        dn_dim_total = LOCAL_DN_KEY_HEADS * DN_DIM * 2 + LOCAL_DN_VAL_HEADS * DN_DIM
-        self.dn: dict[int, list[torch.Tensor]] = {}
-        for i in range(N_LAYERS):
-            if i not in ATTN_LAYERS:
-                conv = torch.zeros((1, DN_CONV - 1, dn_dim_total), dtype=DTYPE, device=self.device)
-                conv_buf = torch.zeros((1, DN_CONV - 1 + 4, dn_dim_total), dtype=DTYPE, device=self.device)
-                rec = torch.zeros((1, LOCAL_DN_VAL_HEADS, DN_DIM, DN_DIM), dtype=torch.float32, device=self.device)
-                rec0 = torch.empty_like(rec)
-                rec1 = torch.empty_like(rec)
-                rec2 = torch.empty_like(rec)
-                self.dn[i] = [conv, rec, rec0, rec1, rec2, conv_buf]
+        self.kc_tp: list[dict[int, torch.Tensor]] = [{} for _ in range(self.tp_size)]
+        self.vc_tp: list[dict[int, torch.Tensor]] = [{} for _ in range(self.tp_size)]
+        for r, dev in enumerate(self.tp_devices):
+            with torch.npu.device(dev):
+                for i in ATTN_LAYERS:
+                    self.kc_tp[r][i] = torch.zeros((1, self.local_kv_heads, self.max_len, HEAD_DIM), dtype=DTYPE, device=dev)
+                    self.vc_tp[r][i] = torch.zeros((1, self.local_kv_heads, self.max_len, HEAD_DIM), dtype=DTYPE, device=dev)
+                torch.npu.synchronize(dev)
+        self.kc = self.kc_tp[0]
+        self.vc = self.vc_tp[0]
 
-        dn_vals = [self.dn[i] for i in sorted(self.dn)]
+        dn_dim_total = self.local_dn_k_heads * DN_DIM * 2 + self.local_dn_v_heads * DN_DIM
+        self.dn_tp: list[dict[int, list[torch.Tensor]]] = [{} for _ in range(self.tp_size)]
+        for r, dev in enumerate(self.tp_devices):
+            with torch.npu.device(dev):
+                for i in range(N_LAYERS):
+                    if i not in ATTN_LAYERS:
+                        conv = torch.zeros((1, DN_CONV - 1, dn_dim_total), dtype=DTYPE, device=dev)
+                        conv_buf = torch.zeros((1, DN_CONV - 1 + 4, dn_dim_total), dtype=DTYPE, device=dev)
+                        rec = torch.zeros((1, self.local_dn_v_heads, DN_DIM, DN_DIM), dtype=torch.float32, device=dev)
+                        rec0 = torch.empty_like(rec)
+                        rec1 = torch.empty_like(rec)
+                        rec2 = torch.empty_like(rec)
+                        self.dn_tp[r][i] = [conv, rec, rec0, rec1, rec2, conv_buf]
+                torch.npu.synchronize(dev)
+        self.dn = self.dn_tp[0]
+
+        # Flat lists spanning ALL TP ranks so reset / rollback / snapshot cover every NPU
+        dn_vals = [self.dn_tp[r][i] for r in range(self.tp_size) for i in sorted(self.dn_tp[r])]
         self._conv_list = [d[0] for d in dn_vals]
         self._rec_in_list = [d[1] for d in dn_vals]
         self._rec_srcs = [[d[2] for d in dn_vals], [d[3] for d in dn_vals], [d[4] for d in dn_vals]]
         self._conv_buf_list = [d[5] for d in dn_vals]
 
-        self.mtp_kc = torch.zeros((1, LOCAL_KV_HEADS, self.mtp_max_len, HEAD_DIM), dtype=DTYPE, device=self.device)
-        self.mtp_vc = torch.zeros((1, LOCAL_KV_HEADS, self.mtp_max_len, HEAD_DIM), dtype=DTYPE, device=self.device)
+        # MTP stays unsharded on npu:0 (full KV_HEADS=4, zero TP comms during 3-hop draft)
+        self.mtp_kc = torch.zeros((1, KV_HEADS, self.mtp_max_len, HEAD_DIM), dtype=DTYPE, device=self.device)
+        self.mtp_vc = torch.zeros((1, KV_HEADS, self.mtp_max_len, HEAD_DIM), dtype=DTYPE, device=self.device)
+
+        # Build unified C++ Multi-Thread Multi-NPU TpEngine (used for TP=1, TP=2, and TP=4!)
+        self._tp_engine = None
+        use_cpp_engine = os.environ.get("ASCEND_USE_CPP_ENGINE", "1").strip().lower() not in ("0", "false", "off", "no")
+        tp_cls = ascendc_ops.get_tp_engine_cls() if use_cpp_engine else None
+        if tp_cls is not None and hasattr(w, "layers_tp"):
+            eng = tp_cls(
+                self.tp_size, N_LAYERS, self.max_len, HIDDEN,
+                self.local_inter, self.local_q_heads, self.local_kv_heads,
+                self.local_dn_k_heads, self.local_dn_v_heads, GDN_CHUNK_SIZE,
+            )
+            for r in range(self.tp_size):
+                eng.set_final_norm(r, w.norms_tp[r])
+                for i in range(N_LAYERS):
+                    lw = w.layers_tp[r][i]
+                    if i in ATTN_LAYERS:
+                        eng.set_layer_gqa(
+                            r, i, lw.norm1, lw.norm2,
+                            *_linear_to_cpp_args(lw.qkv_nz),
+                            *_linear_to_cpp_args(lw.o_nz),
+                            lw.qn, lw.kn, self.kc_tp[r][i], self.vc_tp[r][i],
+                        )
+                    else:
+                        iqkv, iz, ib_pad, in_stride = lw.in_split
+                        conv, rec, rec0, rec1, rec2, conv_buf = self.dn_tp[r][i]
+                        eng.set_layer_gdn(
+                            r, i, lw.norm1, lw.norm2,
+                            *_linear_to_cpp_args(lw.in_nz),
+                            iqkv, iz, ib_pad, in_stride,
+                            *_linear_to_cpp_args(lw.out_nz),
+                            lw.A_log, lw.dt, lw.normw,
+                            lw.conv_w_taps[0], lw.conv_w_taps[1], lw.conv_w_taps[2], lw.conv_w_taps[3],
+                            conv, rec, rec0, rec1, rec2, conv_buf,
+                        )
+                    eng.set_layer_mlp(
+                        r, i,
+                        *_linear_to_cpp_args(lw.gateup_nz),
+                        *_linear_to_cpp_args(lw.down_nz),
+                    )
+            self._tp_engine = eng
+            import atexit
+            atexit.register(eng.shutdown)
+        elif self.tp_size > 1:
+            raise RuntimeError("TP_SIZE > 1 requires the compiled Ascend C _lumine_ascendc extension (TpEngine)")
+
+        # Initialize VitTpEngine AFTER all torch_npu multi-device allocations have drained!
+        if w.vit is not None and getattr(w.vit, "vit_engine", None) is None and getattr(w.vit, "_vit_tp_cls", None) is not None:
+            vcls = w.vit._vit_tp_cls
+            veng = vcls(
+                w.vit.vit_tp, w.vit.depth, w.vit.hidden,
+                w.vit._local_vit_h, w.vit._local_fc1_n, float(w.vit._vit_hd ** -0.5),
+            )
+            for r in range(w.vit.vit_tp):
+                veng.set_merger_norm(r, w.vit.mn_w_tp[r], w.vit.mn_b_tp[r])
+                for i in range(w.vit.depth):
+                    vb = w.vit.blocks_tp[r][i]
+                    veng.set_block(
+                        r, i, vb.n1w, vb.n1b, vb.n2w, vb.n2b,
+                        True, vb.qkv_nz.w_packed, int(vb.qkv_nz.k), int(vb.qkv_nz.pad_n), vb.qkv_b,
+                        True, vb.proj_nz.w_packed, int(vb.proj_nz.k), int(vb.proj_nz.pad_n), vb.proj_b,
+                        True, vb.fc1_nz.w_packed, int(vb.fc1_nz.k), int(vb.fc1_nz.pad_n), vb.fc1_b,
+                        True, vb.fc2_nz.w_packed, int(vb.fc2_nz.k), int(vb.fc2_nz.pad_n), vb.fc2_b,
+                    )
+            w.vit.vit_engine = veng
+            import atexit
+            atexit.register(veng.shutdown)
 
         self.kv_seq = torch.zeros(1, dtype=torch.int32)
         self.mtp_seq = torch.zeros(1, dtype=torch.int32)
@@ -776,15 +1084,50 @@ class AscendExecutor:
         self._decode_start_checkpoint = None
         self._decode_start_buffers = None
 
-        mem_gb = torch.npu.memory_allocated(self.device) / (1024 ** 3)
+        mem_str = ", ".join(
+            f"{d}={torch.npu.memory_allocated(d) / (1024 ** 3):.2f} GiB" for d in self.tp_devices
+        )
         print(
-            f"[AscendExecutor] Ready on {self.device}: max_len={self.max_len}, "
+            f"[AscendExecutor] Ready on {self.tp_devices} (TP={self.tp_size}): max_len={self.max_len}, "
             f"mtp_max_len={self.mtp_max_len}, use_mtp={self.use_mtp}, "
-            f"ascendc={ascendc_ops.is_available()}, w8a8={ascendc_ops.w8a8_available()}, "
+            f"ascendc={ascendc_ops.is_available()}, cpp_tp_engine={self._tp_engine is not None}, "
+            f"w8a8={ascendc_ops.w8a8_available()}, "
             f"sparse_grammar={bool(self.action_grammar and self.action_grammar.sparse_head)}, "
-            f"HBM={mem_gb:.2f} GiB",
+            f"HBM=[{mem_str}]",
             flush=True,
         )
+
+    def describe_dispatch(self) -> dict[str, object]:
+        """Return active Ascend NPU kernel dispatch summary (parity with upstream sash.bench)."""
+        w8 = ascendc_ops.w8a8_available()
+        ac = ascendc_ops.is_available()
+        vit_cpp = bool(ac and self.w.vit is not None and getattr(self.w.vit, "vit_engine", None) is not None)
+        return {
+            "vit_attn_backend": (
+                f"ascendc_vit_fa2_cpp(vit_tp={getattr(self.w.vit, 'vit_tp', 1)})"
+                if vit_cpp
+                else ("ascendc_vit_fa2" if ac else "torch_sdpa")
+            ),
+            "llm_prefill_attn_backend": "ascendc_gqa_fa2_fused_gate" if ac else "torch_bmm",
+            "main_decode_attn_backend": f"ascendc_gqa_splitkv(kv_h={self.local_kv_heads})" if ac else "torch_bmm",
+            "mtp_decode_attn_backend": "ascendc_gqa_splitkv(kv_h=4)" if ac else "torch_bmm",
+            "kv_cache_backend": "ascend_bnsd_fp16",
+            "fp8_gemm_path": (
+                "ascendc_w8a8_int8_cube+fp16_cube_down" if w8
+                else ("ascendc_fp16_cube" if self._tp_engine is not None else "aclnn_fp16_fractal_nz")
+            ),
+            "causal_conv1d_path": "ascendc_causal_conv1d_fused" if ac else "torch_fallback",
+            "cuda_graphs": {
+                "vit": vit_cpp,
+                "decode": bool(self._tp_engine is not None),
+                "unified_decode": bool(self._tp_engine is not None),
+            },
+            "tp_comms_path": (
+                "single-NPU C++ AscendC (TP=1)"
+                if self.tp_size == 1
+                else f"direct-PCIe-P2P C++ multi-thread (TP={self.tp_size})"
+            ),
+        }
 
     def set_action_only(self, enabled: bool) -> None:
         self.action_only_enabled = bool(enabled)
@@ -822,10 +1165,13 @@ class AscendExecutor:
         )
 
     def _restore_slot(self, slot_idx: int) -> None:
-        for dst, src in zip(self._rec_in_list, self._rec_srcs[slot_idx]):
-            dst.copy_(src)
+        if self._tp_engine is not None:
+            self._tp_engine.restore_slot(int(slot_idx))
+            return
         s0 = slot_idx + 1
         s1 = s0 + (DN_CONV - 1)
+        for dst, src in zip(self._rec_in_list, self._rec_srcs[slot_idx]):
+            dst.copy_(src)
         for dst, buf in zip(self._conv_list, self._conv_buf_list):
             dst.copy_(buf[:, s0:s1, :])
 
@@ -833,10 +1179,13 @@ class AscendExecutor:
     def reset(self, req: Req | None = None) -> None:
         self._set_kv_seq(0)
         self._set_mtp_seq(0)
-        for c in self._conv_list:
-            c.zero_()
-        for r in self._rec_in_list:
-            r.zero_()
+        if self._tp_engine is not None:
+            self._tp_engine.reset_gdn()
+        else:
+            for c in self._conv_list:
+                c.zero_()
+            for r in self._rec_in_list:
+                r.zero_()
         self._mtp_prefill_pending = False
         self._mtp_hidden_cur = None
         self._prev_mtp_logits = None
@@ -858,14 +1207,28 @@ class AscendExecutor:
 
     @torch.inference_mode()
     def snapshot_reasoning_state(self, req: Req) -> dict:
+        if self._tp_engine is not None:
+            self._tp_engine.save_gdn_bank(0)
+            ckpt = {
+                "kv_seq": self._kv_seq_cpu,
+                "mtp_seq": self._mtp_seq_cpu,
+                "mtp_seq_cpu": self._mtp_seq_cpu,
+                "pos": int(req.pos),
+                "rope_pos": int(req.rope_pos),
+                "cpp_bank": 0,
+            }
+            self._reasoning_checkpoint = ckpt
+            return ckpt
+        conv_snap = [c.clone() for c in self._conv_list]
+        rec_snap = [r.clone() for r in self._rec_in_list]
         ckpt = {
             "kv_seq": self._kv_seq_cpu,
             "mtp_seq": self._mtp_seq_cpu,
             "mtp_seq_cpu": self._mtp_seq_cpu,
             "pos": int(req.pos),
             "rope_pos": int(req.rope_pos),
-            "conv": [c.clone() for c in self._conv_list],
-            "rec_in": [r.clone() for r in self._rec_in_list],
+            "conv": conv_snap,
+            "rec_in": rec_snap,
         }
         self._reasoning_checkpoint = ckpt
         return ckpt
@@ -880,10 +1243,13 @@ class AscendExecutor:
         self._set_mtp_seq(checkpoint["mtp_seq"])
         req.pos = int(checkpoint["pos"])
         req.rope_pos = int(checkpoint["rope_pos"])
-        for dst, src in zip(self._conv_list, checkpoint["conv"]):
-            dst.copy_(src)
-        for dst, src in zip(self._rec_in_list, checkpoint["rec_in"]):
-            dst.copy_(src)
+        if self._tp_engine is not None and "cpp_bank" in checkpoint:
+            self._tp_engine.load_gdn_bank(int(checkpoint["cpp_bank"]))
+        else:
+            for dst, src in zip(self._conv_list, checkpoint["conv"]):
+                dst.copy_(src)
+            for dst, src in zip(self._rec_in_list, checkpoint["rec_in"]):
+                dst.copy_(src)
         self._mtp_prefill_pending = False
         self._mtp_hidden_cur = None
         self._prev_mtp_logits = None
@@ -906,6 +1272,28 @@ class AscendExecutor:
             or req.rope_pos != self._mtp_prefill_rope_pos
         ):
             raise RuntimeError("Decode checkpoint requires a fresh prefill boundary")
+        if self._tp_engine is not None:
+            self._tp_engine.save_gdn_bank(1)
+            mtp_live = [self.mtp_kc[:, :, -2:, :], self.mtp_vc[:, :, -2:, :]]
+            if self._decode_start_buffers is None:
+                self._decode_start_buffers = [torch.empty_like(t) for t in mtp_live]
+            for dst, src in zip(self._decode_start_buffers, mtp_live):
+                dst.copy_(src)
+            ckpt = {
+                "buffers": self._decode_start_buffers,
+                "cpp_bank": 1,
+                "kv_seq": self._kv_seq_cpu,
+                "mtp_seq": self._mtp_seq_cpu,
+                "pos": int(req.pos),
+                "rope_pos": int(req.rope_pos),
+                "mtp_prefill_pending": self._mtp_prefill_pending,
+                "mtp_prefill_pos": self._mtp_prefill_pos,
+                "mtp_prefill_rope_pos": self._mtp_prefill_rope_pos,
+                "step_kv_rows": self._step_kv_rows,
+                "tail_unbacked": self.tail_unbacked,
+            }
+            self._decode_start_checkpoint = ckpt
+            return ckpt
         live = [
             *self._conv_list,
             *self._rec_in_list,
@@ -935,14 +1323,20 @@ class AscendExecutor:
     def restore_decode_start(self, req: Req, checkpoint: dict) -> None:
         if checkpoint is not self._decode_start_checkpoint:
             raise RuntimeError("Decode checkpoint is stale or belongs to another executor")
-        live = [
-            *self._conv_list,
-            *self._rec_in_list,
-            self.mtp_kc[:, :, -2:, :],
-            self.mtp_vc[:, :, -2:, :],
-        ]
-        for dst, src in zip(live, checkpoint["buffers"]):
-            dst.copy_(src)
+        if self._tp_engine is not None and "cpp_bank" in checkpoint:
+            self._tp_engine.load_gdn_bank(int(checkpoint["cpp_bank"]))
+            mtp_live = [self.mtp_kc[:, :, -2:, :], self.mtp_vc[:, :, -2:, :]]
+            for dst, src in zip(mtp_live, checkpoint["buffers"]):
+                dst.copy_(src)
+        else:
+            live = [
+                *self._conv_list,
+                *self._rec_in_list,
+                self.mtp_kc[:, :, -2:, :],
+                self.mtp_vc[:, :, -2:, :],
+            ]
+            for dst, src in zip(live, checkpoint["buffers"]):
+                dst.copy_(src)
         self._set_kv_seq(checkpoint["kv_seq"])
         self._set_mtp_seq(checkpoint["mtp_seq"])
         req.pos = int(checkpoint["pos"])
@@ -1025,16 +1419,25 @@ class AscendExecutor:
         if rope_count and new_seq > offset:
             cos_c, sin_c = self._spinback_factors(rope_count)
 
-        for i in ATTN_LAYERS:
-            if evict_count and new_seq > offset:
-                self.kc[i][:, :, offset:new_seq, :].copy_(
-                    self.kc[i][:, :, offset + evict_count : seq, :].clone()
+        if self._tp_engine is not None:
+            if new_seq > offset and (evict_count > 0 or cos_c is not None):
+                self._tp_engine.evict_kv(
+                    int(offset), int(evict_count), int(seq),
+                    cos_c.contiguous() if cos_c is not None else None,
+                    sin_c.contiguous() if sin_c is not None else None,
                 )
-                self.vc[i][:, :, offset:new_seq, :].copy_(
-                    self.vc[i][:, :, offset + evict_count : seq, :].clone()
-                )
-            if cos_c is not None:
-                ops.spin_back_k_cache_bnsd(self.kc[i], offset, new_seq, cos_c, sin_c, rot_dims=ROT_DIMS)
+        else:
+            for r, dev in enumerate(self.tp_devices):
+                for i in ATTN_LAYERS:
+                    if evict_count and new_seq > offset:
+                        self.kc_tp[r][i][:, :, offset:new_seq, :].copy_(
+                            self.kc_tp[r][i][:, :, offset + evict_count : seq, :].clone()
+                        )
+                        self.vc_tp[r][i][:, :, offset:new_seq, :].copy_(
+                            self.vc_tp[r][i][:, :, offset + evict_count : seq, :].clone()
+                        )
+                    if cos_c is not None:
+                        ops.spin_back_k_cache_bnsd(self.kc_tp[r][i], offset, new_seq, cos_c, sin_c, rot_dims=ROT_DIMS)
 
         self._set_kv_seq(new_seq)
         req.pos -= evict_count
@@ -1091,8 +1494,16 @@ class AscendExecutor:
         kv_start: int,
     ) -> torch.Tensor:
         B, T, _ = x.shape
-        qk_inner = LOCAL_DN_KEY_HEADS * DN_DIM
-        v_inner = LOCAL_DN_VAL_HEADS * DN_DIM
+        if self._tp_engine is not None and B == 1:
+            x_c = x.contiguous()
+            cos_c = rope_cos.reshape(T, ROT_DIMS).contiguous()
+            sin_c = rope_sin.reshape(T, ROT_DIMS).contiguous()
+            out = torch.empty_like(x_c)
+            self._tp_engine.forward(x_c, cos_c, sin_c, out, T, int(kv_start), False, False)
+            return out
+
+        qk_inner = self.local_dn_k_heads * DN_DIM
+        v_inner = self.local_dn_v_heads * DN_DIM
         gdn_scale = DN_DIM ** -0.5
 
         for i, lw in enumerate(self.w.layers):
@@ -1101,7 +1512,7 @@ class AscendExecutor:
                 qkv = ops.nz_linear(h, lw.qkv_nz)
                 fused = ascendc_ops.gqa_qk_norm_rope_kvwrite(
                     qkv, lw.qn, lw.kn, rope_cos, rope_sin, self.kc[i], self.vc[i], kv_start,
-                    q_heads=LOCAL_Q_HEADS, kv_heads=LOCAL_KV_HEADS, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
+                    q_heads=self.local_q_heads, kv_heads=self.local_kv_heads, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
                 )
                 if fused is not None:
                     q, gate = fused
@@ -1109,26 +1520,29 @@ class AscendExecutor:
                 else:
                     q, k, v, gate = ops.qk_norm_rope(
                         qkv, lw.qn, lw.kn, rope_cos, rope_sin,
-                        q_heads=LOCAL_Q_HEADS, kv_heads=LOCAL_KV_HEADS, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
+                        q_heads=self.local_q_heads, kv_heads=self.local_kv_heads, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
                     )
                     attn_out = ops.gqa_prefill_attn(q, k, v, self.kc[i], self.vc[i], kv_start)
                 gated = attn_out.reshape(B, T, -1) * torch.sigmoid(gate)
                 x = x + ops.nz_linear(gated, lw.o_nz)
             else:
                 in_out = ops.nz_linear(h, lw.in_nz)
-                iqkv, iz, ib = lw.in_split
-                qkv, z, b, a = in_out.split([iqkv, iz, ib, ib], dim=-1)
+                iqkv, iz, ib_pad, _ = lw.in_split
+                qkv = in_out[:, :, :iqkv]
+                z = in_out[:, :, iqkv : iqkv + iz]
+                b = in_out[:, :, iqkv + iz : iqkv + iz + self.local_dn_v_heads]
+                a = in_out[:, :, iqkv + iz + ib_pad : iqkv + iz + ib_pad + self.local_dn_v_heads]
                 conv_state, rec_state = self.dn[i][0], self.dn[i][1]
                 qkv_conv = ops.causal_conv1d_prefill(qkv, conv_state, lw.conv_w_taps)
                 q_raw, k_raw, v_raw = qkv_conv.split([qk_inner, qk_inner, v_inner], dim=-1)
-                q_g = q_raw.view(B, T, LOCAL_DN_KEY_HEADS, DN_DIM)
-                k_g = k_raw.view(B, T, LOCAL_DN_KEY_HEADS, DN_DIM)
-                v_g = v_raw.view(B, T, LOCAL_DN_VAL_HEADS, DN_DIM)
+                q_g = q_raw.view(B, T, self.local_dn_k_heads, DN_DIM)
+                k_g = k_raw.view(B, T, self.local_dn_k_heads, DN_DIM)
+                v_g = v_raw.view(B, T, self.local_dn_v_heads, DN_DIM)
                 gdn_out = ops.gdn_prefill_chunked(
-                    lw.A_log, a, b, lw.dt, q_g, k_g, v_g, rec_state,
-                    scale=gdn_scale, chunk_size=GDN_CHUNK_SIZE,
+                    lw.A_log[: self.local_dn_v_heads], a, b, lw.dt[: self.local_dn_v_heads],
+                    q_g, k_g, v_g, rec_state, scale=gdn_scale, chunk_size=GDN_CHUNK_SIZE,
                 )
-                z4d = z.view(B, T, LOCAL_DN_VAL_HEADS, DN_DIM)
+                z4d = z.view(B, T, self.local_dn_v_heads, DN_DIM)
                 gated = ops.plain_rms_norm_gated(gdn_out, z4d, lw.normw).reshape(B, T, v_inner)
                 x = x + ops.nz_linear(gated, lw.out_nz)
 
@@ -1167,7 +1581,7 @@ class AscendExecutor:
         qkv = ops.nz_linear(h_n1, mtp.qkv_nz)
         _, k, v, _ = ops.qk_norm_rope(
             qkv, mtp.qn, mtp.kn, c_in, s_in,
-            q_heads=LOCAL_Q_HEADS, kv_heads=LOCAL_KV_HEADS, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
+            q_heads=Q_HEADS, kv_heads=KV_HEADS, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
         )
         cur = self._mtp_seq_cpu
         self.mtp_kc[:, :, cur : cur + M, :].copy_(k.transpose(1, 2))
@@ -1275,8 +1689,16 @@ class AscendExecutor:
     ) -> torch.Tensor:
         B, T = tok_ids.shape
         x = F.embedding(tok_ids, self.w.embed)
-        qk_inner = LOCAL_DN_KEY_HEADS * DN_DIM
-        v_inner = LOCAL_DN_VAL_HEADS * DN_DIM
+        if self._tp_engine is not None and B == 1:
+            x_c = x.contiguous()
+            cos_c = cos.reshape(T, ROT_DIMS).contiguous()
+            sin_c = sin.reshape(T, ROT_DIMS).contiguous()
+            out = torch.empty_like(x_c)
+            self._tp_engine.forward(x_c, cos_c, sin_c, out, T, int(kv_seq), True, True)
+            return out
+
+        qk_inner = self.local_dn_k_heads * DN_DIM
+        v_inner = self.local_dn_v_heads * DN_DIM
         gdn_scale = DN_DIM ** -0.5
 
         for i, lw in enumerate(self.w.layers):
@@ -1285,7 +1707,7 @@ class AscendExecutor:
                 qkv = ops.nz_linear(h, lw.qkv_nz)
                 fused = ascendc_ops.gqa_qk_norm_rope_kvwrite(
                     qkv, lw.qn, lw.kn, cos, sin, self.kc[i], self.vc[i], kv_seq,
-                    q_heads=LOCAL_Q_HEADS, kv_heads=LOCAL_KV_HEADS, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
+                    q_heads=self.local_q_heads, kv_heads=self.local_kv_heads, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
                 )
                 if fused is not None:
                     q, gate = fused
@@ -1293,35 +1715,39 @@ class AscendExecutor:
                 else:
                     q, k, v, gate = ops.qk_norm_rope(
                         qkv, lw.qn, lw.kn, cos, sin,
-                        q_heads=LOCAL_Q_HEADS, kv_heads=LOCAL_KV_HEADS, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
+                        q_heads=self.local_q_heads, kv_heads=self.local_kv_heads, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
                     )
                     attn_out = ops.gqa_decode_attn(q, k, v, self.kc[i], self.vc[i], kv_seq)
                 gated = attn_out.reshape(B, T, -1) * torch.sigmoid(gate)
                 x = x + ops.nz_linear(gated, lw.o_nz)
             else:
                 in_out = ops.nz_linear(h, lw.in_nz)
-                iqkv, iz, ib = lw.in_split
-                qkv, z, b, a = in_out.split([iqkv, iz, ib, ib], dim=-1)
+                iqkv, iz, ib_pad, _ = lw.in_split
+                qkv = in_out[:, :, :iqkv]
+                z = in_out[:, :, iqkv : iqkv + iz]
+                b = in_out[:, :, iqkv + iz : iqkv + iz + self.local_dn_v_heads]
+                a = in_out[:, :, iqkv + iz + ib_pad : iqkv + iz + ib_pad + self.local_dn_v_heads]
                 conv, rec, rec0, rec1, rec2, conv_buf = self.dn[i]
                 if T == 4:
                     qkv_conv = ascendc_ops.causal_conv1d_step_t4(qkv, conv, conv_buf, lw.conv_w_taps)
                     q_raw, k_raw, v_raw = qkv_conv.split([qk_inner, qk_inner, v_inner], dim=-1)
-                    q_g = q_raw.view(B, 4, LOCAL_DN_KEY_HEADS, DN_DIM)
-                    k_g = k_raw.view(B, 4, LOCAL_DN_KEY_HEADS, DN_DIM)
-                    v_g = v_raw.view(B, 4, LOCAL_DN_VAL_HEADS, DN_DIM)
+                    q_g = q_raw.view(B, 4, self.local_dn_k_heads, DN_DIM)
+                    k_g = k_raw.view(B, 4, self.local_dn_k_heads, DN_DIM)
+                    v_g = v_raw.view(B, 4, self.local_dn_v_heads, DN_DIM)
                     gdn_out = ascendc_ops.gdn_step_t4(
                         lw.A_log, a, b, lw.dt, q_g, k_g, v_g, rec, rec0, rec1, rec2, scale=gdn_scale
                     )
                 else:
                     qkv_conv = ops.causal_conv1d_step_t1(qkv, conv, lw.conv_w_taps)
                     q_raw, k_raw, v_raw = qkv_conv.split([qk_inner, qk_inner, v_inner], dim=-1)
-                    q_g = q_raw.view(B, T, LOCAL_DN_KEY_HEADS, DN_DIM)
-                    k_g = k_raw.view(B, T, LOCAL_DN_KEY_HEADS, DN_DIM)
-                    v_g = v_raw.view(B, T, LOCAL_DN_VAL_HEADS, DN_DIM)
+                    q_g = q_raw.view(B, T, self.local_dn_k_heads, DN_DIM)
+                    k_g = k_raw.view(B, T, self.local_dn_k_heads, DN_DIM)
+                    v_g = v_raw.view(B, T, self.local_dn_v_heads, DN_DIM)
                     gdn_out = ops.gdn_prefill_sequential(
-                        lw.A_log, a, b, lw.dt, q_g, k_g, v_g, rec, scale=gdn_scale
+                        lw.A_log[: self.local_dn_v_heads], a, b, lw.dt[: self.local_dn_v_heads],
+                        q_g, k_g, v_g, rec, scale=gdn_scale,
                     )
-                z4d = z.view(B, T, LOCAL_DN_VAL_HEADS, DN_DIM)
+                z4d = z.view(B, T, self.local_dn_v_heads, DN_DIM)
                 gated = ascendc_ops.plain_rms_norm_gated(gdn_out, z4d, lw.normw).reshape(B, T, v_inner)
                 x = x + ops.nz_linear(gated, lw.out_nz)
 
@@ -1338,7 +1764,7 @@ class AscendExecutor:
             loc = int(self.action_grammar.vocab_to_compact_cpu[tok_id])
             return float(q_raw[loc].item()) if loc >= 0 else 0.0
         if q_tag == "reason_short":
-            loc = int(self.w.reason_draft_to_local[tok_id].item())
+            loc = int(self.w.reason_draft_to_local[tok_id])
             return float(q_raw[loc].item()) if loc >= 0 else 0.0
         return float(q_raw[tok_id].item())
 
@@ -1356,7 +1782,7 @@ class AscendExecutor:
                 out[valid] = q_raw[locs[valid]]
             return out
         if q_tag == "reason_short":
-            locs = self.w.reason_draft_to_local[idx_cpu]
+            locs = torch.as_tensor(self.w.reason_draft_to_local[idx_cpu.numpy()], dtype=torch.long)
             out = torch.zeros(n, dtype=torch.float32)
             valid = locs >= 0
             if bool(valid.any()):
@@ -1399,7 +1825,7 @@ class AscendExecutor:
         seq = min(self._mtp_seq_cpu, self.mtp_max_len - 1)
         fused = ascendc_ops.gqa_qk_norm_rope_kvwrite(
             qkv, mtp.qn, mtp.kn, cos, sin, self.mtp_kc, self.mtp_vc, seq,
-            q_heads=LOCAL_Q_HEADS, kv_heads=LOCAL_KV_HEADS, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
+            q_heads=Q_HEADS, kv_heads=KV_HEADS, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
         )
         if fused is not None:
             q, gate = fused
@@ -1407,7 +1833,7 @@ class AscendExecutor:
         else:
             q, k, v, gate = ops.qk_norm_rope(
                 qkv, mtp.qn, mtp.kn, cos, sin,
-                q_heads=LOCAL_Q_HEADS, kv_heads=LOCAL_KV_HEADS, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
+                q_heads=Q_HEADS, kv_heads=KV_HEADS, head_dim=HEAD_DIM, rot_dims=ROT_DIMS,
             )
             attn_out = ops.gqa_decode_attn(q, k, v, self.mtp_kc, self.mtp_vc, seq)
         self._set_mtp_seq(seq + 1)

@@ -54,9 +54,9 @@ print(f"CXX11_ABI={1 if torch._C._GLIBCXX_USE_CXX11_ABI else 0}")
 EOF
 )"
 
-echo "[build_ascendc] Compiling torch_npu OpCommand bindings (CXX11_ABI=$CXX11_ABI) ..."
+echo "[build_ascendc] Compiling torch_npu OpCommand + Multi-NPU TpEngine bindings (CXX11_ABI=$CXX11_ABI) ..."
 # shellcheck disable=SC2086
-g++ -O2 -std=c++17 -fPIC -D_GLIBCXX_USE_CXX11_ABI="$CXX11_ABI" \
+g++ -O3 -std=c++17 -fPIC -pthread -D_GLIBCXX_USE_CXX11_ABI="$CXX11_ABI" \
     -I"$PY_INC" $TORCH_INC_FLAGS -I"$NPU_INC_DIR" -I"$ASCEND_HOME/include" \
     -c "$SCRIPT_DIR/torch_bindings.cpp" -o "$SCRIPT_DIR/torch_bindings.o"
 
@@ -71,7 +71,7 @@ echo "[build_ascendc] Linking unified fatobj PyTorch extension $OUT_EXT ..."
     -L"$NPU_LIB_DIR" \
     -Wl,-rpath,"$TORCH_LIB_DIR" \
     -Wl,-rpath,"$NPU_LIB_DIR" \
-    -lascendcl -lruntime -ltorch -ltorch_cpu -ltorch_python -lc10 -ltorch_npu -lstdc++ \
+    -lascendcl -lruntime -lnnopbase -lopapi -lpthread -ltorch -ltorch_cpu -ltorch_python -lc10 -ltorch_npu -lstdc++ \
     -o "$OUT_EXT"
 
 rm -f "$SCRIPT_DIR/all_kernels.o" "$SCRIPT_DIR/gdn_kernels.o" "$SCRIPT_DIR/w8a8_kernels.o" "$SCRIPT_DIR/torch_bindings.o" "$SCRIPT_DIR/liblumine_ascendc.so"

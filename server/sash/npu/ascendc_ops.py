@@ -50,6 +50,8 @@ _ext_error: Optional[str] = None
 
 # Reusable per-device workspace for W8A8 prefill activation quantization (zero per-call alloc)
 _W8A8_WS_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+# Reusable per-device workspace for FP16 Cube prefill activation packing
+_FP16_WS_CACHE: dict[int, torch.Tensor] = {}
 # Reusable per-device workspace for ViT FlashAttention-2 (Q_zz, K_blk, V_blk)
 _VIT_FA_WS_CACHE: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 # Reusable per-device workspace for GQA Split-KV FlashDecoding (part_o, part_m, part_l)
@@ -251,6 +253,85 @@ def w8a8_linear(
     return out
 
 
+# ── Native Ascend C FP16 Cube Linear (dav-c100 Mmad<float, half, half>) ──────
+
+@dataclass(frozen=True)
+class Fp16CubeWeight:
+    """Offline FP16 weight packed in dav-c100 Cube fractal layout [pad_n/128, k/16, 8, 16, 16]."""
+    w_packed: torch.Tensor
+    orig_n: int
+    pad_n: int
+    k: int
+
+
+def can_pack_fp16_cube(w_out_in: torch.Tensor) -> bool:
+    """Return True if [out_features, in_features] weight meets FP16 Cube alignment (K % 128 == 0)."""
+    return (
+        is_available()
+        and w_out_in.ndim == 2
+        and (w_out_in.shape[1] % 128 == 0)
+        and w_out_in.shape[0] > 0
+    )
+
+
+def pack_fp16_cube_weight(w_out_in: torch.Tensor, device: str | torch.device) -> Fp16CubeWeight:
+    """Pack [N, K] FP16 weight into [N_pad/128, K/16, 8, 16, 16] for native Ascend C FP16 Cube GEMM."""
+    orig_n, k = int(w_out_in.shape[0]), int(w_out_in.shape[1])
+    assert k % 128 == 0, f"FP16 Cube GEMM requires K % 128 == 0, got K={k}"
+    pad_n = ((orig_n + 127) // 128) * 128
+
+    w_h = w_out_in.detach().to(device="cpu", dtype=torch.float16)
+    if pad_n > orig_n:
+        w_h = F.pad(w_h, (0, 0, 0, pad_n - orig_n))
+    w_packed = (
+        w_h.view(pad_n // 128, 8, 16, k // 16, 16)
+        .permute(0, 3, 1, 2, 4)
+        .contiguous()
+    )
+    return Fp16CubeWeight(
+        w_packed=w_packed.to(device, non_blocking=False),
+        orig_n=orig_n,
+        pad_n=pad_n,
+        k=k,
+    )
+
+
+def fp16_cube_linear(
+    x: torch.Tensor,
+    w: Fp16CubeWeight,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Execute native Ascend C FP16 Cube GEMM on dav-c100."""
+    ext = _get_ext()
+    assert ext is not None, "Ascend C extension required for Fp16CubeWeight"
+    orig_shape = x.shape
+    k = w.k
+    m = x.numel() // k
+    if m == 0:
+        return torch.empty((*orig_shape[:-1], w.orig_n), dtype=torch.float16, device=x.device)
+
+    x2d = x.reshape(m, k)
+    if not (x2d.is_contiguous() and _is_aligned(x2d)):
+        x2d = x2d.contiguous()
+
+    out2d = torch.empty((m, w.pad_n), dtype=torch.float16, device=x.device)
+    m_pad16 = ((m + 15) // 16) * 16
+    dev_idx = x.device.index if x.device.index is not None else 0
+    need_a = max(m_pad16 * k, 16 * 4096)
+    ws_a = _FP16_WS_CACHE.get(dev_idx)
+    if ws_a is None or ws_a.numel() < need_a:
+        ws_a = torch.empty((need_a,), dtype=torch.float16, device=x.device)
+        _FP16_WS_CACHE[dev_idx] = ws_a
+
+    ext.fp16_linear(x2d, w.w_packed, out2d, ws_a, m, k, w.pad_n)
+    if w.pad_n > w.orig_n:
+        out2d = out2d[:, : w.orig_n]
+    out = out2d.view(*orig_shape[:-1], w.orig_n)
+    if bias is not None:
+        out = out + bias
+    return out
+
+
 # ── GDN / Conv1d / RMSNormGated / SwiGLU Fused Kernels ───────────────────────
 
 def gdn_step_t4(
@@ -296,7 +377,7 @@ def gdn_step_t4(
     ):
         hv = int(v.shape[2])
         h = int(q.shape[2])
-        if hv in (16, 32, 64) and h > 0 and (hv % h == 0):
+        if hv in (8, 16, 32, 64) and h > 0 and (hv % h == 0):
             ratio = hv // h
             A_log_c = A_log if (A_log.is_contiguous() and _is_aligned(A_log)) else A_log.contiguous()
             dt_bias_c = dt_bias if (dt_bias.is_contiguous() and _is_aligned(dt_bias)) else dt_bias.contiguous()
@@ -506,9 +587,10 @@ def _get_gqa_dec_workspace(
     dev_idx = device.index if device.index is not None else 0
     hit = _GQA_DEC_WS_CACHE.get(dev_idx)
     if hit is None:
-        part_o = torch.empty((4, 7, 16, 256), dtype=torch.float32, device=device)
-        part_m = torch.empty((4, 7, 16), dtype=torch.float32, device=device)
-        part_l = torch.empty((4, 7, 16), dtype=torch.float32, device=device)
+        # Sized for up to 30 total KV-head x split tiles (TP1: 4x7=28, TP2: 2x15=30, TP4: 1x30=30)
+        part_o = torch.empty((30, 16, 256), dtype=torch.float32, device=device)
+        part_m = torch.empty((30, 16), dtype=torch.float32, device=device)
+        part_l = torch.empty((30, 16), dtype=torch.float32, device=device)
         hit = (part_o, part_m, part_l)
         _GQA_DEC_WS_CACHE[dev_idx] = hit
     return hit
@@ -519,8 +601,10 @@ def gqa_flash_decode(
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
     kv_seq: int,
+    *,
+    gate: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
-    """Split-KV FlashDecoding for Q [1, T, 16, 256] (T <= 4) on BNSD KV cache [1, 4, MAX_LEN, 256]."""
+    """Split-KV FlashDecoding for Q [1, T, kv_h*4, 256] (T <= 4) on BNSD KV cache [1, kv_h, MAX_LEN, 256]."""
     ext = _get_ext()
     if (
         ext is None
@@ -529,20 +613,27 @@ def gqa_flash_decode(
         or q.ndim != 4
         or q.shape[0] != 1
         or not (1 <= q.shape[1] <= 4)
-        or q.shape[2] != 16
         or q.shape[3] != 256
-        or k_cache.shape[1] != 4
+        or k_cache.shape[1] not in (1, 2, 4)
+        or q.shape[2] != k_cache.shape[1] * 4
         or k_cache.shape[3] != 256
         or not k_cache.is_contiguous()
         or not v_cache.is_contiguous()
     ):
         return None
     T = int(q.shape[1])
+    kv_h = int(k_cache.shape[1])
+    q_h = kv_h * 4
     max_len = int(k_cache.shape[2])
     q_c = q if (q.is_contiguous() and _is_aligned(q)) else q.contiguous()
+    gate_c = None
+    if gate is not None:
+        gate_c = gate if (gate.is_contiguous() and _is_aligned(gate)) else gate.contiguous()
     ws_o, ws_m, ws_l = _get_gqa_dec_workspace(q_c.device)
-    out = torch.empty((1, T, 16, 256), dtype=torch.float16, device=q_c.device)
-    ext.gqa_flash_decode(q_c, k_cache, v_cache, ws_o, ws_m, ws_l, out, T, int(kv_seq), max_len, 256 ** -0.5)
+    out = torch.empty((1, T, q_h, 256), dtype=torch.float16, device=q_c.device)
+    ext.gqa_flash_decode(
+        q_c, k_cache, v_cache, ws_o, ws_m, ws_l, out, T, int(kv_seq), max_len, 256 ** -0.5, kv_h, gate_c
+    )
     return out
 
 
@@ -551,8 +642,10 @@ def gqa_flash_prefill(
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
     kv_start: int,
+    *,
+    gate: Optional[torch.Tensor] = None,
 ) -> Optional[torch.Tensor]:
-    """Causal GQA FlashAttention-2 for Q [1, T, 16, 256] on BNSD KV cache [1, 4, MAX_LEN, 256]."""
+    """Causal GQA FlashAttention-2 for Q [1, T, kv_h*4, 256] on BNSD KV cache [1, kv_h, MAX_LEN, 256]."""
     ext = _get_ext()
     if (
         ext is None
@@ -561,19 +654,24 @@ def gqa_flash_prefill(
         or q.ndim != 4
         or q.shape[0] != 1
         or q.shape[1] < 1
-        or q.shape[2] != 16
         or q.shape[3] != 256
-        or k_cache.shape[1] != 4
+        or k_cache.shape[1] not in (1, 2, 4)
+        or q.shape[2] != k_cache.shape[1] * 4
         or k_cache.shape[3] != 256
         or not k_cache.is_contiguous()
         or not v_cache.is_contiguous()
     ):
         return None
     T = int(q.shape[1])
+    kv_h = int(k_cache.shape[1])
+    q_h = kv_h * 4
     max_len = int(k_cache.shape[2])
     q_c = q if (q.is_contiguous() and _is_aligned(q)) else q.contiguous()
-    out = torch.empty((1, T, 16, 256), dtype=torch.float16, device=q_c.device)
-    ext.gqa_flash_prefill(q_c, k_cache, v_cache, out, T, int(kv_start), max_len, 256 ** -0.5)
+    gate_c = None
+    if gate is not None:
+        gate_c = gate if (gate.is_contiguous() and _is_aligned(gate)) else gate.contiguous()
+    out = torch.empty((1, T, q_h, 256), dtype=torch.float16, device=q_c.device)
+    ext.gqa_flash_prefill(q_c, k_cache, v_cache, out, T, int(kv_start), max_len, 256 ** -0.5, kv_h, gate_c)
     return out
 
 
@@ -668,7 +766,7 @@ def gdn_prefill_chunked(
     T = int(v.shape[1])
     HV = int(v.shape[2])
     H = int(q.shape[2])
-    if T <= 8 or HV not in (16, 32, 64) or H <= 0 or (HV % H != 0):
+    if T <= 8 or HV not in (8, 16, 32, 64) or H <= 0 or (HV % H != 0):
         return None
 
     C = min(int(chunk_size), 128)
@@ -732,20 +830,22 @@ def gqa_qk_norm_rope_kvwrite(
 ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
     """Fuse QKV split + Gemma RMSNorm + partial M-RoPE + BNSD KV cache write.
 
-    Returns (q [1, T, 16, 256], gate [1, T, 4096]) or None if shape is unsupported.
+    Supports TP=1 (16/4), TP=2 (8/2), TP=4 (4/1).
+    Returns (q [1, T, q_heads, 256], gate [1, T, q_heads*256]) or None if shape is unsupported.
     """
     ext = _get_ext()
+    expected_stride = q_heads * 2 * head_dim + 2 * kv_heads * head_dim
     if (
         ext is None
         or qkv.device.type != "npu"
         or qkv.dtype != torch.float16
         or qkv.ndim != 3
         or qkv.shape[0] != 1
-        or q_heads != 16
-        or kv_heads != 4
+        or kv_heads not in (1, 2, 4)
+        or q_heads != kv_heads * 4
         or head_dim != 256
         or rot_dims != 64
-        or qkv.shape[2] != 10240
+        or qkv.shape[2] != expected_stride
         or not k_cache.is_contiguous()
         or not v_cache.is_contiguous()
     ):
@@ -762,13 +862,75 @@ def gqa_qk_norm_rope_kvwrite(
     cos_c = cos2 if (cos2.is_contiguous() and _is_aligned(cos2)) else cos2.contiguous()
     sin_c = sin2 if (sin2.is_contiguous() and _is_aligned(sin2)) else sin2.contiguous()
 
-    q_out = torch.empty((1, T, 16, 256), dtype=torch.float16, device=qkv_c.device)
-    gate_out = torch.empty((1, T, 4096), dtype=torch.float16, device=qkv_c.device)
+    q_out = torch.empty((1, T, q_heads, 256), dtype=torch.float16, device=qkv_c.device)
+    gate_out = torch.empty((1, T, q_heads * 256), dtype=torch.float16, device=qkv_c.device)
     ext.gqa_qk_norm_rope_kvwrite(
         qkv_c, qn_c, kn_c, cos_c, sin_c, q_out, gate_out, k_cache, v_cache,
-        T, int(kv_start), max_len, float(eps),
+        T, int(kv_start), max_len, float(eps), int(q_heads), int(kv_heads),
     )
     return q_out, gate_out
+
+
+# ── Single-Pass Causal Conv1d Prefill + SiLU & Fused Gemma RMSNorm ───────────
+
+def causal_conv1d_prefill_silu(
+    qkv: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_w_taps: tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+) -> Optional[torch.Tensor]:
+    """Single-pass Ascend C causal conv1d (width=4) + exact FP32 SiLU + state update."""
+    ext = _get_ext()
+    if (
+        ext is None
+        or qkv.device.type != "npu"
+        or qkv.dtype != torch.float16
+        or qkv.ndim != 3
+        or qkv.shape[0] != 1
+        or qkv.shape[1] <= 0
+        or (qkv.shape[2] % 256 != 0)
+        or not conv_state.is_contiguous()
+    ):
+        return None
+    T = int(qkv.shape[1])
+    dim = int(qkv.shape[2])
+    qkv_t, qkv_stride = _prepare_t_2d(qkv, T, dim)
+    w0, w1, w2, w3 = (w.contiguous() for w in conv_w_taps)
+    out = torch.empty((1, T, dim), dtype=torch.float16, device=qkv_t.device)
+    ext.causal_conv1d_prefill_silu(qkv_t, conv_state, w0, w1, w2, w3, out, T, dim, qkv_stride)
+    return out
+
+
+def gemma_rms_norm(x: torch.Tensor, w_p1: torch.Tensor, eps: float = 1e-6) -> Optional[torch.Tensor]:
+    """Fused Ascend C FP32-variance Gemma RMSNorm for D divisible by 64 (<= 4096)."""
+    ext = _get_ext()
+    if (
+        ext is None
+        or x.device.type != "npu"
+        or x.dtype != torch.float16
+        or x.numel() == 0
+        or (x.shape[-1] % 64 != 0)
+        or x.shape[-1] > 4096
+    ):
+        return None
+    x_c = x if (x.is_contiguous() and _is_aligned(x)) else x.contiguous()
+    w_c = w_p1 if (w_p1.is_contiguous() and _is_aligned(w_p1)) else w_p1.contiguous()
+    D = int(x_c.shape[-1])
+    M = int(x_c.numel() // D)
+    out = torch.empty_like(x_c)
+    ext.gemma_rms_norm(x_c, w_c, out, M, D, float(eps))
+    return out
+
+
+def get_tp_engine_cls():
+    """Return the C++ Multi-NPU TpEngine class if compiled, else None."""
+    ext = _get_ext()
+    return getattr(ext, "TpEngine", None) if ext is not None else None
+
+
+def get_vit_tp_engine_cls():
+    """Return the C++ Multi-NPU VitTpEngine class if compiled, else None."""
+    ext = _get_ext()
+    return getattr(ext, "VitTpEngine", None) if ext is not None else None
 
 
 # ── ViT Fused GELU (tanh) & FP32 LayerNorm ──────────────────────────────────

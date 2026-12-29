@@ -38,12 +38,14 @@ def to_nz_weight(w_out_in: torch.Tensor, device: str | torch.device, *, use_nz: 
 
 def nz_linear(
     x: torch.Tensor,
-    w_nz: torch.Tensor | ascendc_ops.W8A8Weight,
+    w_nz: torch.Tensor | ascendc_ops.W8A8Weight | ascendc_ops.Fp16CubeWeight,
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Linear projection x @ w (+ optional bias) via Ascend C W8A8 Cube or FP16 FRACTAL_NZ."""
+    """Linear projection x @ w (+ optional bias) via Ascend C W8A8/FP16 Cube or FP16 FRACTAL_NZ."""
     if isinstance(w_nz, ascendc_ops.W8A8Weight):
         return ascendc_ops.w8a8_linear(x, w_nz, bias)
+    if isinstance(w_nz, ascendc_ops.Fp16CubeWeight):
+        return ascendc_ops.fp16_cube_linear(x, w_nz, bias)
     out = torch.matmul(x, w_nz)
     if bias is not None:
         out = out + bias
@@ -133,6 +135,9 @@ def causal_conv1d_prefill(
     `conv_state` has channel-last shape [B, 3, DIM] FP16 (zero transposes).
     `conv_w_taps` is (w0, w1, w2, w3), each [1, 1, DIM] FP16.
     """
+    ac_out = ascendc_ops.causal_conv1d_prefill_silu(qkv, conv_state, conv_w_taps)
+    if ac_out is not None:
+        return ac_out
     T = qkv.shape[1]
     buf = torch.cat([conv_state, qkv], dim=1)  # [B, T + 3, DIM]
     conv_state.copy_(buf[:, -3:, :])

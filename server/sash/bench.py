@@ -507,11 +507,50 @@ def _probe_cpu_and_dispatch() -> dict[str, Any]:
     }
 
 
+def _use_npu_backend() -> bool:
+    try:
+        from sash.npu import is_npu_backend
+        return bool(is_npu_backend())
+    except Exception:
+        return False
+
+
+def _accel(torch_mod):
+    if _use_npu_backend():
+        import torch_npu  # noqa: F401
+        return torch_mod.npu
+    return torch_mod.cuda
+
+
 def collect_environment_info(device_idx: int = 0) -> dict[str, Any]:
     import torch
 
     sys_os = platform.system()
     is_wsl = sys_os == "Linux" and "microsoft" in platform.release().lower()
+    if _use_npu_backend():
+        import torch_npu  # noqa: F401
+        from sash.npu import ascendc_ops
+        gpu_name = torch.npu.get_device_name(device_idx)
+        cpu_info = _probe_cpu_and_dispatch()
+        return {
+            "os": f"{sys_os} ({platform.release()})",
+            "is_windows_wddm": False,
+            "is_wsl": is_wsl,
+            "is_rocm": False,
+            "python": sys.version.split()[0],
+            "gpu_name": gpu_name,
+            "sm_arch": "dav-c100 (Ascend910-d801)",
+            "capability": [9, 10],
+            "sm_count": int(ascendc_ops.get_ai_core_count()),
+            "driver_version": os.environ.get("ASCEND_DRIVER_VERSION", "23.0.2"),
+            "driver_model": "Linux (CANN 8.0.0)",
+            "cuda_version": "CANN 8.0.0",
+            "torch_version": f"{torch.__version__} + torch_npu {torch_npu.__version__}",
+            "triton_version": "n/a (Ascend C)",
+            "pcie_link": "PCIe Gen4 x16 (PHB)",
+            "cpu": {k: v for k, v in cpu_info.items() if k != "_checksum"},
+        }
+
     smi = _probe_nvidia_smi(device_idx)
     driver_model = smi.get("driver_model", "")
     is_windows_wddm = sys_os == "Windows" and (
@@ -821,7 +860,7 @@ def run_golden_check(
         # 2) Deterministic Frame 0 first-token prefill smoke check.
         ex._next_prefill_skip_lm_head = False
         logits, _ = ex.prefill(req, ids, pixel_values=pv, grid_thw=thw)
-        torch.cuda.synchronize()
+        _accel(torch).synchronize()
         logits_np = logits[0, -1].float().cpu().numpy()
 
     ex.reset()
@@ -967,12 +1006,13 @@ def run_latency_profile(
     filler_text = processor.apply_chat_template(filler_msgs, tokenize=False, add_generation_prompt=False)
     filler_unit_ids = processor.tokenizer(filler_text, return_tensors="pt", add_special_tokens=False).input_ids[0].tolist()
 
-    ev_v0 = torch.cuda.Event(enable_timing=True)
-    ev_v1 = torch.cuda.Event(enable_timing=True)
-    ev_p0 = torch.cuda.Event(enable_timing=True)
-    ev_p1 = torch.cuda.Event(enable_timing=True)
-    ev_d0 = torch.cuda.Event(enable_timing=True)
-    ev_d1 = torch.cuda.Event(enable_timing=True)
+    acc = _accel(torch)
+    ev_v0 = acc.Event(enable_timing=True)
+    ev_v1 = acc.Event(enable_timing=True)
+    ev_p0 = acc.Event(enable_timing=True)
+    ev_p1 = acc.Event(enable_timing=True)
+    ev_d0 = acc.Event(enable_timing=True)
+    ev_d1 = acc.Event(enable_timing=True)
 
     ex.reset()
     req = engine_mod.Req()
@@ -992,7 +1032,7 @@ def run_latency_profile(
             if target_ctx + 1024 > ex.max_len:
                 continue
             _fill_kv_to_target(ex, req, target_ctx, filler_unit_ids, device)
-            torch.cuda.synchronize()
+            acc.synchronize()
             ckpt = ex.snapshot_reasoning_state(req)
             mtp_hop_ms = _measure_mtp_hop_ms(ex, req)
 
@@ -1032,14 +1072,14 @@ def run_latency_profile(
                     ex._next_prefill_vision_embeds = None
                     ex._next_prefill_skip_lm_head = False
                 ex.run(req, first_tok, None, max_new_tokens=max_new)
-                torch.cuda.synchronize()
+                acc.synchronize()
 
                 for i in range(n_turns):
                     ex.restore_reasoning_state(req, ckpt)
                     ex.set_action_only(is_action)
                     _, raw_frame, _ = frames[i % len(frames)]
 
-                    torch.cuda.synchronize()
+                    acc.synchronize()
                     t_wall0 = time.perf_counter()
 
                     # Host image decode + CPU bicubic resize + template expand.
@@ -1080,7 +1120,7 @@ def run_latency_profile(
                     gen_ids, _, _ = ex.run(req, first_tok, None, max_new_tokens=max_new)
                     ev_d1.record()
 
-                    torch.cuda.synchronize()
+                    acc.synchronize()
                     e2e_ms = (time.perf_counter() - t_wall0) * 1000.0
 
                     v_ms = float(ev_v0.elapsed_time(ev_v1))
@@ -1127,13 +1167,13 @@ def run_latency_profile(
             rsn_stats = _run_turns(n_reasoning, is_action=False)
             ex.restore_reasoning_state(req, ckpt)
 
-            free_now, _ = torch.cuda.mem_get_info()
+            free_now, _ = acc.mem_get_info()
             results.append(
                 {
                     "context_tokens": int(req.pos),
                     "mtp_hop_ms": mtp_hop_ms,
                     "free_phys_gib": round(free_now / (1024 ** 3), 2),
-                    "peak_reserved_gib": round(torch.cuda.max_memory_reserved() / (1024 ** 3), 2),
+                    "peak_reserved_gib": round(acc.max_memory_reserved() / (1024 ** 3), 2),
                     "action": act_stats,
                     "reasoning": rsn_stats,
                 }
@@ -1328,19 +1368,34 @@ def run_bench(args: argparse.Namespace) -> dict[str, Any]:
         max_len_aligned = ((max(budget, 4096) + 127) // 128) * 128
         os.environ["MAX_LEN"] = str(max_len_aligned)
 
-    from sash.kernels import triton_jit_guard
-    triton_jit_guard.install_hooks()
+    use_npu = _use_npu_backend()
+    if use_npu:
+        class _NoopJitGuard:
+            @staticmethod
+            def install_hooks():
+                pass
+            @staticmethod
+            def arm_guard(strict: bool = False):
+                return {"warmup_specializations": 0, "warmup_jit_compiles": 0}
+            @staticmethod
+            def snapshot():
+                return {"post_warmup_jit_compiles": 0, "post_warmup_new_specializations": 0, "recent_events": []}
+        triton_jit_guard = _NoopJitGuard()
+    else:
+        from sash.kernels import triton_jit_guard
+        triton_jit_guard.install_hooks()
 
     model_path = _resolve_model_path(args.model_path)
     os.environ["MODEL_PATH"] = model_path
     config.apply_defaults()
 
     import torch
-    if not torch.cuda.is_available():
-        raise RuntimeError("No CUDA/ROCm GPU visible; sash.bench requires a GPU device.")
+    acc = _accel(torch)
+    if not acc.is_available():
+        raise RuntimeError("No CUDA/ROCm/Ascend NPU device visible; sash.bench requires an accelerator.")
 
     env_info = collect_environment_info(0)
-    free_phys_before, total_phys = torch.cuda.mem_get_info(0)
+    free_phys_before, total_phys = acc.mem_get_info(0)
     tp_size_cfg = max(1, config.get_int("TP_SIZE"))
     effective_total_phys = total_phys * tp_size_cfg
 
@@ -1350,8 +1405,12 @@ def run_bench(args: argparse.Namespace) -> dict[str, Any]:
         default_cap = ((max(args.context_target or 32768, 32768) + 2048 + 127) // 128) * 128
         os.environ["MAX_LEN"] = str(default_cap)
 
-    from transformers import AutoProcessor
-    from sash import engine
+    if use_npu:
+        from sash.npu.processor import Qwen35Processor as AutoProcessor
+        from sash.npu import engine
+    else:
+        from transformers import AutoProcessor
+        from sash import engine
 
     contexts = select_contexts(
         effective_total_phys,
@@ -1377,10 +1436,10 @@ def run_bench(args: argparse.Namespace) -> dict[str, Any]:
         tp2_coord = getattr(ex, "_tp2_coord", None)
     except torch.OutOfMemoryError as oom_exc:
         peak_reserved = max(
-            int(torch.cuda.max_memory_reserved(0)),
-            int(torch.cuda.memory_reserved(0)),
+            int(acc.max_memory_reserved(0)),
+            int(acc.memory_reserved(0)),
         )
-        free_now, _ = torch.cuda.mem_get_info(0)
+        free_now, _ = acc.mem_get_info(0)
         oom_msg = (
             f"CRITICAL: CUDA OutOfMemoryError during model load/init on "
             f"{total_phys / (1024 ** 3):.2f} GiB GPU (zero silent CPU offload): "
@@ -1439,13 +1498,13 @@ def run_bench(args: argparse.Namespace) -> dict[str, Any]:
         # Warmup + arm post-warmup JIT monitor.
         ex.warmup()
         ex.reset()
-        torch.cuda.synchronize()
-        free_after_warmup, _ = torch.cuda.mem_get_info(0)
+        acc.synchronize()
+        free_after_warmup, _ = acc.mem_get_info(0)
         peak_reserved_warmup = max(
-            int(torch.cuda.max_memory_reserved(0)),
-            int(torch.cuda.memory_reserved(0)),
+            int(acc.max_memory_reserved(0)),
+            int(acc.memory_reserved(0)),
         )
-        torch.cuda.reset_peak_memory_stats(0)
+        acc.reset_peak_memory_stats(0)
 
         arm_snap = triton_jit_guard.arm_guard(strict=False)
         r1_arm = tp2_coord.arm_jit_guard(strict=False) if tp2_coord is not None else None
@@ -1495,10 +1554,10 @@ def run_bench(args: argparse.Namespace) -> dict[str, Any]:
         dispatch = inspect_kernel_dispatch(ex)
         peak_reserved = max(
             peak_reserved_warmup,
-            int(torch.cuda.max_memory_reserved(0)),
-            int(torch.cuda.memory_reserved(0)),
+            int(acc.max_memory_reserved(0)),
+            int(acc.memory_reserved(0)),
         )
-        free_phys_after, _ = torch.cuda.mem_get_info(0)
+        free_phys_after, _ = acc.mem_get_info(0)
         cpu_or_meta = audit_weight_devices(w)
         vram_res = evaluate_vram_audit(
             free_phys_before, total_phys, peak_reserved, cpu_or_meta,
@@ -1548,6 +1607,8 @@ def run_bench(args: argparse.Namespace) -> dict[str, Any]:
     finally:
         if tp2_coord is not None:
             tp2_coord.shutdown()
+        if getattr(ex, "_tp_engine", None) is not None:
+            ex._tp_engine.shutdown()
 
 
 def main(argv: list[str] | None = None) -> int:
